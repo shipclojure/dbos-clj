@@ -448,19 +448,6 @@
 
 ;; -- Enqueueing (DBOS instance or DBOSClient) ---------------------------------
 
-(defonce ^:private legacy-enqueue-options-warned? (atom false))
-
-(defn- warn-legacy-enqueue-options!
-  "Log, once per JVM, that DBOSClient$EnqueueOptions is deprecated in DBOS."
-  []
-  (when (compare-and-set! legacy-enqueue-options-warned? false true)
-    (trove/log! {:level :warn
-                 :id :enqueue/deprecated-options
-                 :msg (str "DBOSClient$EnqueueOptions is deprecated in DBOS and "
-                           "will be removed in 2.0 - pass a "
-                           "dev.dbos.transact.EnqueueOptions or an options map "
-                           "to enqueue-workflow! instead")})))
-
 (defprotocol WorkflowEnqueuer
   "The enqueue step of `enqueue-workflow!`, satisfied by both DBOS and
   DBOSClient. `opts` is what `resolve-enqueue-options` built."
@@ -489,8 +476,7 @@
   (-enqueue-workflow! [this opts args]
     (if (instance? DBOSClient$EnqueueOptions opts)
       ;; Legacy (deprecated) overload, kept for pre-built legacy options.
-      (do (warn-legacy-enqueue-options!)
-          (.enqueueWorkflow ^DBOSClient this ^DBOSClient$EnqueueOptions opts ^objects args))
+      (.enqueueWorkflow ^DBOSClient this ^DBOSClient$EnqueueOptions opts ^objects args)
       (.enqueueWorkflow ^DBOSClient this ^EnqueueOptions opts ^objects args)))
   (-missing-queue-type [_] :dbos.client/missing-queue))
 
@@ -850,8 +836,7 @@
                  StartWorkflowOptions is rejected with ex-info
                  :dbos.core/invalid-options, and so is a legacy
                  DBOSClient$EnqueueOptions on a DBOS instance (a DBOSClient
-                 still accepts it, deprecated in DBOS, with a one-time
-                 warning)
+                 still accepts it, but the class is deprecated in DBOS)
   - `input`      the single serializable workflow argument
 
   (enqueue-workflow! dbos-or-client :my/wf

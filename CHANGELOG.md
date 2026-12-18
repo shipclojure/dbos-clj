@@ -37,7 +37,7 @@ Moves to dbos-transact-java 1.1.1 ([1.1.0 release notes](https://github.com/dbos
 
 ### Deprecated
 
-- Passing a pre-built `DBOSClient$EnqueueOptions` to `enqueue-workflow!` with a `DBOSClient` — still accepted, but the class is deprecated in DBOS (removal in 2.0), and a warning is logged once per JVM. Use `dev.dbos.transact.EnqueueOptions` or an options map.
+- Passing a pre-built `DBOSClient$EnqueueOptions` to `enqueue-workflow!` with a `DBOSClient` — still accepted, but the class is deprecated in DBOS (removal in 2.0). Use `dev.dbos.transact.EnqueueOptions` or an options map.
 - `dbos.query/list-workflows` `:status` (single string) — still works and merges into `:statuses`, which now takes a string or a collection. Prefer `:statuses`.
 - DBOS 1.1 deprecates in-memory `Queue` registration. `:queues` keeps working; dbos-clj moves to data-driven queue maps in 0.9.0.
 

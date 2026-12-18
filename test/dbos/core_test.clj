@@ -1,6 +1,5 @@
 (ns dbos.core-test
   (:require
-   [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
    [dbos.client :as client]
    [dbos.core :as core]
@@ -482,28 +481,6 @@
   (testing "a StartWorkflowOptions can't be enqueued via the client"
     (let [data (thrown-data #(client/enqueue-workflow! nil :my.ns/wf (StartWorkflowOptions.) {}))]
       (is (= :dbos.core/invalid-options (:error/type data))))))
-
-(deftest legacy-enqueue-options-warning-test
-  (let [warn! #'core/warn-legacy-enqueue-options!
-        warned? #'core/legacy-enqueue-options-warned?
-        logs (atom [])
-        was @@warned?]
-    (try
-      (reset! @warned? false)
-      (binding [trove/*log-fn* (fn [_ns _coords level id payload_]
-                                 (swap! logs conj {:level level :id id
-                                                   :msg (:msg (force payload_))}))]
-        (warn!)
-        (warn!))
-      (testing "the deprecation warning is logged once, not per call"
-        (is (= 1 (count @logs))))
-      (testing "it is a WARN naming DBOSClient$EnqueueOptions, pointing at the replacement"
-        (let [{:keys [level msg]} (first @logs)]
-          (is (= :warn level))
-          (is (str/includes? msg "DBOSClient$EnqueueOptions"))
-          (is (str/includes? msg "dev.dbos.transact.EnqueueOptions"))))
-      (finally
-        (reset! @warned? was)))))
 
 (deftest create-client-missing-source-test
   ;; Throws before any connection is attempted, so no live DB is needed.

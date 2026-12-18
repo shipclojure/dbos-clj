@@ -67,8 +67,7 @@
 
   A queue is REQUIRED for the string/map forms: without one it throws ex-info
   with :error/type :dbos.client/missing-queue. A pre-built legacy
-  DBOSClient$EnqueueOptions is still accepted but deprecated in DBOS (a
-  warning is logged once).
+  DBOSClient$EnqueueOptions is still accepted but deprecated in DBOS.
 
   (enqueue-workflow! client :my/wf
                      {:workflow/id \"wf-1\" :workflow/queue \"my-queue\"}
