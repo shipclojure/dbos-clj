@@ -34,7 +34,8 @@
   ;; Outside any step body: fine.
   (dbos/set-event! dbos :progress 1)
   (dbos/workflow-sleep dbos (Duration/ofMillis 50))
-  (dbos/start-workflow! dbos :wf/child {:workflow/id "child"} input))
+  (dbos/start-workflow! dbos :wf/child {:workflow/id "child"} input)
+  (dbos/enqueue-workflow! dbos :wf/child {:workflow/queue "q"} input))
 
 (defn ok-sequential-steps [dbos input]
   ;; Sibling steps are fine — only nesting is not.
@@ -125,6 +126,11 @@
   ;; error: child workflow started from a step
   (run-step dbos "outer"
             (dbos/start-workflow! dbos :wf/child {:workflow/id "c"} input)))
+
+(defn bad-enqueue-workflow-in-step [dbos input]
+  ;; error: child workflow enqueued from a step
+  (do-step! dbos "outer"
+            (dbos/enqueue-workflow! dbos :wf/child {:workflow/queue "q"} input)))
 
 (defn bad-set-event-in-step [dbos]
   ;; error: event published from a step

@@ -5,7 +5,8 @@
    [clojure.walk :as walk]
    [dbos.core :as core]
    [dbos.query :as query]
-   [dbos.test-system :as test-system :refer [*instance*]])
+   [dbos.serializer :as serializer]
+   [dbos.test-system :as test-system :refer [*client* *instance*]])
   (:import
    (dev.dbos.transact DBOS DBOSClient)
    (dev.dbos.transact.workflow ListWorkflowsInput)))
@@ -13,6 +14,9 @@
 ;; The live-DBOS tests below need the example system; the pure ones above it
 ;; don't, but a :once fixture is cheap enough to share.
 (use-fixtures :once test-system/with-example-system)
+
+;; :app-name of the example's :dbos/instance (example system.edn)
+(def ^:private example-app-name "dbos-example")
 
 (deftest ->list-workflows-input-test
   (testing "builds a ListWorkflowsInput from a Clojure map"
@@ -32,7 +36,28 @@
 
   (testing "an unknown status string throws (WorkflowState/valueOf)"
     (is (thrown? IllegalArgumentException
-                 (query/->list-workflows-input {:status "NOT_A_STATE"})))))
+                 (query/->list-workflows-input {:status "NOT_A_STATE"}))))
+
+  (testing "application and schedule names: collections plus single values"
+    (let [^ListWorkflowsInput input (query/->list-workflows-input
+                                     {:application-names ["app-a" "app-b"]
+                                      :application-name "app-c"
+                                      :schedule-names ["nightly"]
+                                      :schedule-name "hourly"})]
+      (is (= ["app-a" "app-b" "app-c"] (.applicationName input)))
+      (is (= ["nightly" "hourly"] (.scheduleName input)))))
+
+  (testing "a single application/schedule name alone is a one-element filter"
+    (let [^ListWorkflowsInput input (query/->list-workflows-input
+                                     {:application-name "app-a"
+                                      :schedule-name "nightly"})]
+      (is (= ["app-a"] (.applicationName input)))
+      (is (= ["nightly"] (.scheduleName input)))))
+
+  (testing "application/schedule filters stay unset when absent"
+    (let [input (query/->list-workflows-input {})]
+      (is (nil? (.applicationName input)))
+      (is (nil? (.scheduleName input))))))
 
 (deftest protocol-extended-onto-both-handles-test
   (testing "WorkflowQueryable is extended onto both DBOS and DBOSClient"
@@ -42,6 +67,32 @@
 (deftest workflow-status->map-nil-test
   (testing "nil WorkflowStatus maps to nil"
     (is (nil? (query/workflow-status->map nil)))))
+
+(deftest step-info->map-nil-test
+  (testing "nil StepInfo maps to nil"
+    (is (nil? (query/step-info->map nil)))))
+
+(deftest ^:integration list-workflows-application-name-test
+  (let [wf-id (str "test-app-name-" (random-uuid))
+        _ @(core/start-workflow! *instance* :dbos.example/dummy wf-id
+                                 {:message "app-name"})
+        list-ids (fn [queryable filters]
+                   (mapv :workflow-id
+                         (query/list-workflows queryable
+                                               (assoc filters :workflow-ids [wf-id]))))]
+    (testing "a workflow carries the application name it ran under"
+      (is (= example-app-name
+             (:application-name (query/get-workflow-status *instance* wf-id))))
+      (is (nil? (:schedule-name (query/get-workflow-status *instance* wf-id)))))
+
+    (testing ":application-name / :application-names filter, via instance and client"
+      (doseq [queryable [*instance* *client*]]
+        (is (= [wf-id] (list-ids queryable {:application-name example-app-name})))
+        (is (= [wf-id] (list-ids queryable {:application-names ["other" example-app-name]})))
+        (is (= [] (list-ids queryable {:application-names ["other"]})))))
+
+    (testing ":schedule-name excludes a workflow no schedule started"
+      (is (= [] (list-ids *instance* {:schedule-name "nightly"}))))))
 
 ;; -- whole-shape assertions --------------------------------------------------
 ;;
@@ -98,14 +149,18 @@
       (update :steps #(scrub-steps wf-id %))))
 
 (defn- step
-  "A step map with the keys `list-workflow-steps` always returns."
+  "A step map with the keys `list-workflow-steps` always returns. Checkpointed
+  steps record the serializer's format id; a step that only starts a child
+  workflow writes no payload, so pass `:serialization nil` for it. Every step
+  records the example's application name."
   [id name output & {:as extra}]
   (merge {:function-id id
           :function-name name
           :output output
           :error nil
           :child-workflow-id nil
-          :serialization nil}
+          :serialization serializer/serializer-name
+          :application-name example-app-name}
          extra))
 
 (defn- process-item-child
@@ -120,6 +175,8 @@
    :input [{:item item}]
    :output {:item item :squared (* item item) :processed? true}
    :queue-name "dbos-example-queue"
+   :application-name example-app-name
+   :schedule-name nil
    :priority 0
    :recovery-attempts 1
    :timeout-ms nil
@@ -154,6 +211,8 @@
               :input [{:n 3}]
               :output fan-out-3-result
               :queue-name nil
+              :application-name example-app-name
+              :schedule-name nil
               :priority 0
               :recovery-attempts 1
               :timeout-ms nil
@@ -162,13 +221,16 @@
                ;; each child is expanded at the step that started it ...
                (step 1 "process-item" nil
                      :child-workflow-id "<wf>|item-1"
-                     :child-workflow (process-item-child 1))
+                     :child-workflow (process-item-child 1)
+                     :serialization nil)
                (step 2 "process-item" nil
                      :child-workflow-id "<wf>|item-2"
-                     :child-workflow (process-item-child 2))
+                     :child-workflow (process-item-child 2)
+                     :serialization nil)
                (step 3 "process-item" nil
                      :child-workflow-id "<wf>|item-3"
-                     :child-workflow (process-item-child 3))
+                     :child-workflow (process-item-child 3)
+                     :serialization nil)
                ;; ... and not again where it was awaited, even though the
                ;; awaiting step names the same child
                (step 4 "DBOS.getResult" {:item 1 :squared 1 :processed? true}
@@ -204,11 +266,14 @@
                        :child/workflow-id "<wf>|child"
                        :child/result dummy-result}
               :queue-name nil
+              :application-name example-app-name
+              :schedule-name nil
               :priority 0
               :recovery-attempts 1
               :timeout-ms nil
               :steps
               [(step 0 "dummy" nil
+                     :serialization nil
                      :child-workflow-id "<wf>|child"
                      :child-workflow
                      {:workflow-id "<wf>|child"
@@ -220,6 +285,8 @@
                       :input [{:message "from-parent"}]
                       :output dummy-result
                       :queue-name nil
+                      :application-name example-app-name
+                      :schedule-name nil
                       :priority 0
                       :recovery-attempts 1
                       :timeout-ms nil

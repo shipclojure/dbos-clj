@@ -21,18 +21,24 @@
 
 (defn- env [k default] (or (System/getenv k) default))
 
+(defn db-config
+  "The test database's :database-url / :db-user / :db-password, from env."
+  []
+  {:database-url (env "DBOS_TEST_DATABASE_URL"
+                      "jdbc:postgresql://localhost:5432/dbos_clj_test")
+   :db-user (env "DBOS_TEST_DB_USER" "postgres")
+   :db-password (env "DBOS_TEST_DB_PASSWORD" "postgres")})
+
 (defn with-example-system
   "A `:once` fixture binding `*instance*` and `*client*` for the test run."
   [f]
   (let [sys (system/start!)
         the-client (client/create-client
-                    {:database-url (env "DBOS_TEST_DATABASE_URL"
-                                        "jdbc:postgresql://localhost:5432/dbos_clj_test")
-                     :db-user (env "DBOS_TEST_DB_USER" "postgres")
-                     :db-password (env "DBOS_TEST_DB_PASSWORD" "postgres")
-                     ;; the client must share the instance's serializer so the
-                     ;; two agree on the wire format (java.time handlers, etc.)
-                     :serializer (serializer/transit-serializer)})]
+                    (assoc (db-config)
+                           ;; the client must share the instance's serializer so
+                           ;; the two agree on the wire format (java.time
+                           ;; handlers, etc.)
+                           :serializer (serializer/transit-serializer)))]
     (try
       (binding [*instance* (:dbos/instance sys)
                 *client* the-client]

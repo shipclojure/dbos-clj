@@ -9,13 +9,16 @@ A small wrapper over [dbos-transact-java](https://github.com/dbos-inc/dbos-trans
 
 - [Why use it?](#why-use-it)
 - [Installation](#installation)
+  - [Compatibility](#compatibility)
 - [Getting started](#getting-started)
 - [Configuration & lifecycle](#configuration--lifecycle)
   - [Config keys](#config-keys)
   - [Queues](#queues)
 - [Workflow dispatch](#workflow-dispatch)
+  - [Timeouts](#timeouts)
   - [App version](#app-version)
   - [Child workflows](#child-workflows)
+  - [Enqueuing by name](#enqueuing-by-name)
   - [Scheduled workflows](#scheduled-workflows)
 - [Writing workflows](#writing-workflows)
   - [What should you wrap in a dbos step](#what-should-you-wrap-in-a-dbos-step)
@@ -34,6 +37,7 @@ A small wrapper over [dbos-transact-java](https://github.com/dbos-inc/dbos-trans
 - [Events](#events)
 - [Logging](#logging)
   - [Step context inside step bodies](#step-context-inside-step-bodies)
+- [Upgrading from 0.7 (DBOS 1.0 → 1.1)](#upgrading-from-07-dbos-10--11)
 - [AI agent skill](#ai-agent-skill)
 - [Development](#development)
   - [Tests](#tests)
@@ -54,14 +58,28 @@ The Java version of DBOS has some weird kinks when it comes to interop with cloj
 
 Deps:
 ```clojure
-com.shipclojure/dbos-clj {:mvn/version "0.7.0"}
+com.shipclojure/dbos-clj {:mvn/version "0.8.0"}
 ```
 
 Or lein:
 
 ```clojure
-[com.shipclojure/dbos-clj "0.7.0"]
+[com.shipclojure/dbos-clj "0.8.0"]
 ```
+
+### Compatibility
+
+Each `dbos-clj` minor line is built against one `dbos-transact-java` release, which it pulls in for you:
+
+| dbos-clj        | dbos-transact-java |
+|-----------------|--------------------|
+| 0.7.x           | 1.0.0              |
+| 0.8.x           | 1.1.1              |
+| 0.9.x (planned) | 1.2.0              |
+
+DBOS requires the **whole fleet** to be on 1.1 before anything moves to 1.2, so upgrade through 0.8.x - don't jump from 0.7 to 0.9. And don't pin `dev.dbos/transact` down to 1.1.0 yourself: 1.1.1 is what keeps payloads intact when Conductor exports/imports workflows between 1.1 and 1.2.
+
+Coming from 0.7? Read [Upgrading from 0.7 (DBOS 1.0 → 1.1)](#upgrading-from-07-dbos-10--11) first.
 
 
 ## Getting started
@@ -145,7 +163,7 @@ Queues and workflows can only be registered **before** launch - that's exactly w
 - **Serializer** - `:serializer`, a `DBOSSerializer`; defaults to the Transit one (see [Serialization](#serialization)).
 - **Queues** - `:listen-queues`, a seq of queue names *this* executor should consume from (see below).
 - **Admin HTTP server** - `:admin-server?` to enable it, `:admin-server-port` for the port.
-- **Other knobs** - `:scheduler-polling-interval` (a `java.time.Duration`), `:use-listen-notify?` (Postgres LISTEN/NOTIFY for queue wakeups, on by default), `:enable-patching?`.
+- **Other knobs** - `:scheduler-polling-interval` (a `java.time.Duration`), `:use-listen-notify?` (Postgres LISTEN/NOTIFY for queue wakeups, on by default), `:enable-patching?`, `:database-polling-concurrency` (int, how many database polls DBOS may run concurrently; DBOS picks a default), `:notification-coalesce-interval` (a `Duration` over which LISTEN/NOTIFY wakeups are coalesced; DBOS defaults to 10ms and throws below 1ms).
 - **Conductor** - `:conductor {:domain .. :api-key .. :executor-metadata {..}}` for DBOS Conductor.
 
 ### Queues
@@ -167,11 +185,13 @@ A queue routes work to a pool of workers. Build one with the `Queue` builders (s
 
 `:queues` and `:listen-queues` are independent: `:queues` *registers* each queue and its config (concurrency, rate limits), while `:listen-queues` controls which registered queues this executor actually *pulls work from*. That split is what lets you run separate executors off one codebase - e.g. an API executor that registers a queue and enqueues onto it but doesn't listen, and a worker executor that listens and runs the work.
 
+> DBOS 1.1 deprecates registering in-memory `Queue` instances in favour of database-backed queues (removal is planned for DBOS 2.0). `:queues` keeps working in 0.8.x; dbos-clj will move to data-driven queue maps in 0.9.0. No action needed yet.
+
 ## Workflow dispatch
 
-There are two ways to kick off a workflow: `start-workflow!` runs it on *this* process' executor, and `enqueue-workflow!` drops it on a queue for some *other* process to pick up (see [DBOS Client](#dbos-client)).
+There are two ways to kick off a workflow: `start-workflow!` runs a workflow registered on *this* instance, and `enqueue-workflow!` drops it on a queue **by name** for whichever executor listens there to pick up. `enqueue-workflow!` exists on a DBOS instance (`dbos.core`, see [Enqueuing by name](#enqueuing-by-name)) and on a `DBOSClient` (`dbos.client`, see [DBOS Client](#dbos-client)).
 
-Both take the workflow **id-or-opts** as their third argument, and you can pass it three different ways:
+All of them take the workflow **id-or-opts** as their third argument, and you can pass it three different ways:
 
 ```clojure
 (import '(dev.dbos.transact StartWorkflowOptions))
@@ -185,8 +205,8 @@ Both take the workflow **id-or-opts** as their third argument, and you can pass 
 ;; 2. an options map - every key is optional, but you almost always want an id
 (dbos/start-workflow! dbos-instance :workflow/sync-db-with-remote
                       {:workflow/id "sync-user-john-to-remote"
-                       :workflow/queue "my-queue"          ; a name string OR a Queue instance
-                       :workflow/timeout (Duration/ofMinutes 5)
+                       :workflow/queue "my-queue"          ; a name string, Queue or QueueName
+                       :workflow/timeout (Duration/ofMinutes 5) ; or :none / :inherit - see Timeouts
                        :workflow/deduplication-id "sync-john-once"
                        :workflow/priority 10               ; lower runs first
                        :workflow/delay (Duration/ofSeconds 30)
@@ -204,19 +224,38 @@ Both take the workflow **id-or-opts** as their third argument, and you can pass 
                       {:user-id "john-123"})
 ```
 
+The map also takes `:workflow/deadline` (an `Instant`) and, for enqueuing only, `:workflow/application-name` - the DBOS application the workflow belongs to when several apps share one system database (`start-workflow!` ignores it). The pre-built form must match the call: `start-workflow!` takes a `StartWorkflowOptions`, `enqueue-workflow!` a `dev.dbos.transact.EnqueueOptions` (the client also still accepts a legacy `DBOSClient$EnqueueOptions`, deprecated in DBOS). Mixing them up throws `ex-info` with `:error/type :dbos.core/invalid-options`.
+
 The **workflow instance id** is your idempotency key: start the same id twice and DBOS replays the recorded run instead of executing it again. You can access the instance id with `(dbos/workflow-id)` from inside the workflow body, or outside from the resulting handle with `(.workflowId handle)`.
 
 Omit the id entirely - pass `nil`, or a map without `:workflow/id` - and DBOS assigns a random UUID. You lose idempotent replay (there's no stable key to dedupe on), but you can still read the generated id off the handle.
 
-Enqueuing looks the same, but goes through a `DBOSClient` and **requires a queue** (that's how a worker finds the work - there is no default queue):
+Enqueuing looks the same, but **requires a queue** (that's how a worker finds the work - there is no default queue). Leave it out and you get an `ex-info` with `:error/type :dbos.core/missing-queue` (`:dbos.client/missing-queue` from the client):
 
 ```clojure
 (require '[dbos.client :as client])
 
+;; from a process running a DBOS instance
+(dbos/enqueue-workflow! dbos-instance :workflow/sync-db-with-remote
+                        {:workflow/id "sync-user-john-to-remote"
+                         :workflow/queue "my-queue"}      ; required
+                        {:user-id "john-123"})
+
+;; or from a process that only holds a DBOSClient
 (client/enqueue-workflow! a-client :workflow/sync-db-with-remote
                           {:workflow/id "sync-user-john-to-remote"
                            :workflow/queue "my-queue"}    ; required
                           {:user-id "john-123"})
+```
+
+### Timeouts
+
+`:workflow/timeout` takes a `java.time.Duration`, `:none` (explicitly no timeout), `:inherit` (inherit the parent workflow's timeout), or a pre-built `dev.dbos.transact.workflow.Timeout`. Anything else throws `ex-info`:
+
+```clojure
+{:workflow/timeout (Duration/ofMinutes 5)}   ; explicit timeout
+{:workflow/timeout :none}                    ; explicitly no timeout
+{:workflow/timeout :inherit}                 ; whatever the parent workflow has
 ```
 
 ### App version
@@ -251,6 +290,30 @@ Inside a workflow body you can fan out to **child workflows** with `start-workfl
                       ids)]
     ;; start them all first, then await - that's where the parallelism comes from
     {:results (mapv deref handles)}))
+```
+
+### Enqueuing by name
+
+`dbos/enqueue-workflow!` enqueues a workflow on a queue by its name - it needs no reference to the workflow fn, and the workflow does **not** have to be registered on this instance. That makes it the tool for targeting a workflow owned by another process or by another application sharing the system database.
+
+Called from inside a workflow body it behaves like `start-workflow!`: the enqueue is recorded as a step of the parent and, without an explicit `:workflow/id`, the child gets an id derived from the parent's (DBOS currently uses `<parent-id>-<step>`), so replaying the parent returns the recorded child instead of enqueuing it twice. The same body-only, deterministic-order rules as [Child workflows](#child-workflows) apply:
+
+```clojure
+(defn enqueue-parent [{:keys [queue]} dbos input]
+  (let [handle (dbos/enqueue-workflow! dbos :workflow/sync-db-with-remote
+                                       {:workflow/queue queue}   ; required
+                                       input)]
+    {:child/workflow-id (.workflowId handle)
+     :child/result @handle}))
+```
+
+The target is normally the workflow's namespaced keyword. A plain **String** names a workflow with no `className` - for workflows registered by another DBOS SDK (Python, TypeScript, Go), which look workflows up by name alone. Java executors on DBOS 1.1 can't run class-less workflows, so only use the String form for non-Java targets - and remember the input is written with *your* configured serializer, so the other side has to be able to read it. Anything else throws `ex-info` with `:error/type :dbos.core/invalid-workflow-target`.
+
+```clojure
+(dbos/enqueue-workflow! dbos-instance "process_payment"     ; e.g. a Python workflow
+                        {:workflow/queue "payments"
+                         :workflow/application-name "billing"}
+                        {:order-id "o-42"})
 ```
 
 ### Scheduled workflows
@@ -439,7 +502,7 @@ What it catches:
 | `:dbos-clj/invalid-step-option` | warning | Unknown keys in the options map, and option values of the wrong type.                                                                                |
 | `:dbos-clj/empty-step-body`     | warning | A step with no body: recorded as having run, but does nothing.                                                                                       |
 | `:dbos-clj/nested-step`         | error   | A step inside another step's body.                                                                                                                   |
-| `:dbos-clj/step-body-violation` | error   | `start-workflow!`, `set-event!`, `workflow-sleep` or `get-event` called from inside a step body.                                                     |
+| `:dbos-clj/step-body-violation` | error   | `start-workflow!`, `enqueue-workflow!`, `set-event!`, `workflow-sleep` or `get-event` called from inside a step body.                                |
 
 The one worth the install on its own is the unknown-option check. `->step-options` destructures the map, so a typo is not an error - it is silently dropped, and your step quietly stops retrying:
 
@@ -611,7 +674,9 @@ If you run a DBOS executor outside your main app process but you still want to d
    {:datasource db                         ; a javax.sql.DataSource, OR
     ;; :database-url "jdbc:postgresql://..." :db-user "..." :db-password "..."
     :schema "dbos"                          ; optional, match your executor's schema
-    :serializer my-serializer}))            ; optional, but see below
+    :serializer my-serializer               ; optional, but see below
+    :application-name "my-app"              ; optional, scope to one app's rows
+    :use-listen-notify? false}))            ; optional, LISTEN/NOTIFY wakeups (default false)
 
 ;; enqueue - the worker listening on :workflow/queue picks it up
 (client/enqueue-workflow! a-client :workflow/sync-db-with-remote
@@ -627,7 +692,10 @@ Things to know:
 - **Point it at the same database** your executor uses - the client dispatches by writing rows into DBOS's tables, it doesn't call the executor directly.
 - **Use the same serializer** you configured on the instance, so the input you enqueue deserializes correctly on the worker side.
 - **A queue is required** when enqueuing (see [Workflow dispatch](#workflow-dispatch)).
-- There's **no client-side registry**: the `(workflowName, className)` pair is derived from the workflow keyword, so a typo'd keyword doesn't fail here - it surfaces as a durable `NOT_FOUND` when the worker tries to run it.
+- There's **no client-side registry**: the `(workflowName, className)` pair is derived from the workflow keyword, so a typo'd keyword doesn't fail here - it surfaces as a durable `NOT_FOUND` when the worker tries to run it. Like `dbos/enqueue-workflow!`, the client also accepts a String workflow name for name-only (non-Java) targets - see [Enqueuing by name](#enqueuing-by-name).
+- `:application-name` scopes the client to one application's rows when several apps share a system database; without it the client sees every application's rows. Blank counts as absent.
+- `:use-listen-notify?` makes the client wait for results/events via Postgres LISTEN/NOTIFY instead of polling. It defaults to `false`. With no flag given, `:database-url` plus `:application-name` passes `false` explicitly (no DBOS constructor takes an application name without it) and every other combination relies on the DBOS constructor default, also `false`, so behaviour is identical.
+- The connection is opened **eagerly**: `create-client` reads the system schema version and throws if the database is unreachable or its DBOS schema is too old, rather than failing later with "relation does not exist".
 - The client can also do read-side work: `retrieve-workflow` gets a derefable handle to an already-enqueued workflow by id, and the querying/event fns below accept a client too.
 
 ```clojure
@@ -656,12 +724,21 @@ The read-side lives in `dbos.query` and works the same on a DBOS instance or a `
                        :limit 50
                        :sort-desc? true})
 
+;; filter by DBOS application or by the schedule that started a workflow -
+;; each takes a collection or a single value
+(query/list-workflows dbos-instance
+                      {:application-names ["my-app" "billing"]   ; or :application-name "my-app"
+                       :schedule-name "nightly-cleanup"})         ; or :schedule-names [...]
+
 ;; the recorded steps of one workflow, in execution order
 (query/list-workflow-steps dbos-instance "sync-user-john")
-;; => [{:function-id 0 :function-name "fetch from db" :output {...} ...} ...]
+;; => [{:function-id 0 :function-name "fetch from db" :output {...}
+;;      :serialization "transit_json_verbose" :application-name "my-app" ...} ...]
 ```
 
-Status strings and handy sets (`terminal-statuses`, `in-progress-statuses`, ...) live in `dbos.constants`, which is pure `.cljc` data - safe to share with a ClojureScript UI.
+Status maps carry `:application-name` (the DBOS application that ran the workflow) and `:schedule-name` (nil unless a schedule started it; `apply-schedules!` names each schedule after its workflow keyword's name); step maps carry `:application-name` and `:serialization` (the format the step's checkpoint was written in - nil for a step that only starts a child). Version maps from `list-app-versions` / `get-latest-app-version` carry `:application-name` too.
+
+Status strings and handy sets (`terminal-statuses`, `in-progress-statuses`, ...) live in `dbos.constants`, which is pure `.cljc` data - safe to share with a ClojureScript UI. `status-delayed` (`"DELAYED"`) is a workflow enqueued with `:workflow/delay` that isn't eligible to run yet; it's part of `in-progress-statuses` and `all-statuses`.
 
 ### Inspecting a whole workflow tree
 
@@ -775,6 +852,37 @@ To tag *native* backend calls too — a bare `t/log!`, a `μ/log`, an MDC-aware 
 `call-api` now logs with `:workflow/step "call-the-api"` attached, without knowing anything about DBOS.
 
 The bridge is off by default, so nothing is injected into your backend's own context unless you ask for it. It is supported by the Telemere, Timbre, μ/log and SLF4J (MDC-capable provider) backends.
+
+## Upgrading from 0.7 (DBOS 1.0 → 1.1)
+
+0.8.0 moves from `dbos-transact-java` 1.0.0 to 1.1.1 (release notes: [1.1.0](https://github.com/dbos-inc/dbos-transact-java/releases/tag/1.1.0), [1.1.1](https://github.com/dbos-inc/dbos-transact-java/releases/tag/1.1.1)). What matters when you roll it out:
+
+**Rolling upgrade.** DBOS 1.1 reads the new payload/debouncer formats but still writes the old ones, so 0.8 executors can run alongside 0.7 ones during a rollout. 0.9 (DBOS 1.2) can *not* run alongside 0.7 - finish moving the fleet to 0.8 first (see [Compatibility](#compatibility)).
+
+**Database & operations**
+
+- **System DB migrations** now go up to **112**. With `:migrate? true` DBOS runs them on launch; otherwise run them with `dbosctl migrate`. `transact-cli` is gone - use `dbosctl`.
+- **App version.** The computed application version now includes the application name ([DBOS #471](https://github.com/dbos-inc/dbos-transact-java/pull/471)). dbos-clj already tells you to set `:app-version` by hand; if you didn't, every executor computes a new version anyway, so plan the upgrade like a version change.
+- **Recovery re-enqueues.** A `PENDING` workflow whose executor is gone goes back to `ENQUEUED` (on DBOS's internal queue if it had none) and any executor may pick it up. Executors managed by Conductor don't self-recover at launch.
+- Workflows with **no app version** are dequeued only by executors running the latest version.
+- **Validation.** A negative `:workflow/priority` is now rejected, and registering a queue with only half a rate limit throws.
+- **Several apps can share one system database**, told apart by their application name. Registering a queue, schedule or version owned by another application throws `DBOSApplicationNameConflictException`. Rows written before 1.1 have a NULL application and are visible to every application. Filter with `:application-name(s)` in [`list-workflows`](#querying-workflows); target another app with `:workflow/application-name` when [enqueuing](#enqueuing-by-name).
+- **Step checkpoints record their serialization format**: `:serialization` on step maps is now e.g. `"transit_json_verbose"` instead of nil (steps that only start a child stay nil) - [DBOS #484](https://github.com/dbos-inc/dbos-transact-java/pull/484).
+- **Scheduled workflows always use the application's serializer** - Conductor triggers/backfills used to ignore the configured one ([DBOS #523](https://github.com/dbos-inc/dbos-transact-java/issues/523), [#525](https://github.com/dbos-inc/dbos-transact-java/pull/525)).
+- **Conductor export/import keeps transit payloads byte-for-byte** (DBOS 1.1.1, [#582](https://github.com/dbos-inc/dbos-transact-java/pull/582)).
+
+**DBOSClient**
+
+- `useListenNotify` now defaults to `false` (before 1.1 the setting never took effect). Opt in with `:use-listen-notify? true` on `create-client`.
+- The client checks the system DB schema version on connect, so pointing it at an unmigrated database gives a clear error instead of "relation does not exist".
+
+**dbos-clj API changes you may hit**
+
+- `->enqueue-options` now returns a `dev.dbos.transact.EnqueueOptions` (was `DBOSClient$EnqueueOptions`, now deprecated in DBOS - a pre-built one is still accepted by `client/enqueue-workflow!`), and it now requires `:queue`.
+- `StartWorkflowOptions.timeout()` returns a `Timeout` instead of a `Duration` (a DBOS change) - only matters if you read it back from a pre-built options object.
+- Status, step and version maps gained keys (`:application-name`, `:schedule-name`), so whole-map comparisons in tests need updating - compare with `select-keys`.
+- `dbos.constants` sets (`in-progress-statuses`, `all-statuses`) now include `"DELAYED"`.
+- New `:error/type` values: `:dbos.core/invalid-options` (wrong pre-built options for the call) and `:dbos.core/invalid-workflow-target`. The client keeps `:dbos.client/missing-queue`.
 
 
 ## AI agent skill

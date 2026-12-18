@@ -1,12 +1,13 @@
 (ns dbos.core-test
   (:require
    [clojure.test :refer [deftest is testing]]
+   [dbos.client :as client]
    [dbos.core :as core]
    [taoensso.trove :as trove])
   (:import
-   (dev.dbos.transact DBOSClient$EnqueueOptions StartWorkflowOptions)
+   (dev.dbos.transact DBOSClient$EnqueueOptions EnqueueOptions StartWorkflowOptions)
    (dev.dbos.transact.config DBOSConfig)
-   (dev.dbos.transact.workflow Queue StepOptions VersionInfo)
+   (dev.dbos.transact.workflow Queue QueueName StepOptions Timeout VersionInfo)
    (java.time Duration Instant)))
 
 ;; -- Step macros (no live DBOS; execute-step is redefined) --------------------
@@ -141,14 +142,63 @@
     (is (instance? StartWorkflowOptions (core/->start-options {})))))
 
 (deftest ->enqueue-options-test
-  (testing "builds a DBOSClient$EnqueueOptions targeting the given identity"
-    (let [^DBOSClient$EnqueueOptions opts (core/->enqueue-options
-                                           {:workflow-name "wf"
-                                            :class-name "my.ns"
-                                            :queue "q"
-                                            :workflow-id "wf-2"
-                                            :priority 1})]
-      (is (instance? DBOSClient$EnqueueOptions opts)))))
+  (testing "builds an EnqueueOptions targeting the given identity"
+    (let [^EnqueueOptions opts (core/->enqueue-options
+                                {:workflow-name "wf"
+                                 :class-name "my.ns"
+                                 :queue "q"
+                                 :workflow-id "wf-2"
+                                 :priority 1})]
+      (is (instance? EnqueueOptions opts))))
+
+  (testing "a missing queue throws ex-info (the EnqueueOptions ctor requires one)"
+    (let [m {:workflow-name "wf" :class-name "my.ns"}]
+      (is (thrown-with-msg? clojure.lang.ExceptionInfo #"requires a :queue"
+                            (core/->enqueue-options m)))
+      (is (= {:error/type :dbos.core/invalid-options :options m}
+             (try (core/->enqueue-options m)
+                  (catch clojure.lang.ExceptionInfo e (ex-data e)))))))
+
+  (testing ":queue accepts a name string, a QueueName or a Queue instance"
+    (doseq [queue ["q" (QueueName. "q") (Queue. "q")]]
+      (is (= "q" (.queueName ^EnqueueOptions (core/->enqueue-options
+                                              {:workflow-name "wf"
+                                               :class-name "my.ns"
+                                               :queue queue})))
+          (str "queue given as " (class queue))))))
+
+(deftest ->options-timeout-test
+  (let [five (Duration/ofSeconds 5)
+        start-timeout (fn [t]
+                        (.timeout ^StartWorkflowOptions (core/->start-options {:timeout t})))
+        enqueue-timeout (fn [t]
+                          (.timeout ^EnqueueOptions (core/->enqueue-options
+                                                     {:workflow-name "wf"
+                                                      :class-name "my.ns"
+                                                      :queue "q"
+                                                      :timeout t})))]
+    (doseq [[builder timeout-of] [["->start-options" start-timeout]
+                                  ["->enqueue-options" enqueue-timeout]]]
+      (testing (str builder " maps a Duration to an explicit Timeout")
+        (is (= (Timeout/of five) (timeout-of five))))
+
+      (testing (str builder " maps :none / :inherit to the Timeout sentinels")
+        (is (= (Timeout/none) (timeout-of :none)))
+        (is (= (Timeout/inherit) (timeout-of :inherit))))
+
+      (testing (str builder " passes a Timeout instance through")
+        (let [t (Timeout/of five)]
+          (is (identical? t (timeout-of t)))))
+
+      (testing (str builder " leaves the timeout unset when absent")
+        (is (nil? (timeout-of nil))))
+
+      (testing (str builder " rejects an invalid timeout value")
+        (is (thrown-with-msg? clojure.lang.ExceptionInfo #"timeout must be"
+                              (timeout-of 5000)))
+        (is (= {:timeout :forever}
+               (try (timeout-of :forever)
+                    (catch clojure.lang.ExceptionInfo e (ex-data e)))))))))
 
 (deftest ->start-options-per-field-fidelity-test
   (testing "every requested field round-trips onto the StartWorkflowOptions"
@@ -173,24 +223,48 @@
       (is (= "v9" (.appVersion opts))))))
 
 (deftest ->enqueue-options-per-field-fidelity-test
-  (testing "every requested field round-trips onto the DBOSClient$EnqueueOptions"
-    (let [^DBOSClient$EnqueueOptions opts (core/->enqueue-options
-                                           {:workflow-name "wf"
-                                            :class-name "my.ns"
-                                            :queue "q"
-                                            :workflow-id "wf-2"
-                                            :priority 1
-                                            :deduplication-id "dd"
-                                            :app-version "v9"
-                                            :queue-partition-key "pk"})]
+  (testing "every requested field round-trips onto the EnqueueOptions"
+    (let [delay (Duration/ofSeconds 1)
+          deadline (Instant/parse "2030-01-01T00:00:00Z")
+          ^EnqueueOptions opts (core/->enqueue-options
+                                {:workflow-name "wf"
+                                 :class-name "my.ns"
+                                 :queue "q"
+                                 :workflow-id "wf-2"
+                                 :priority 1
+                                 :deduplication-id "dd"
+                                 :delay delay
+                                 :deadline deadline
+                                 :app-version "v9"
+                                 :queue-partition-key "pk"
+                                 :application-name "other-app"})]
       (is (= "wf" (.workflowName opts)))
       (is (= "my.ns" (.className opts)))
       (is (= "q" (.queueName opts)))
       (is (= "wf-2" (.workflowId opts)))
       (is (= 1 (.priority opts)))
       (is (= "dd" (.deduplicationId opts)))
+      (is (= delay (.delay opts)))
+      (is (= deadline (.deadline opts)))
       (is (= "v9" (.appVersion opts)))
-      (is (= "pk" (.queuePartitionKey opts))))))
+      (is (= "pk" (.queuePartitionKey opts)))
+      (is (= "other-app" (.applicationName opts)))))
+
+  (testing "the application name is unset when absent"
+    (is (nil? (.applicationName ^EnqueueOptions (core/->enqueue-options
+                                                 {:workflow-name "wf"
+                                                  :class-name "my.ns"
+                                                  :queue "q"})))))
+
+  (testing ":workflow/application-name flows through ->workflow-opts"
+    (is (= "other-app"
+           (.applicationName ^EnqueueOptions
+            (core/->enqueue-options
+             (assoc (core/->workflow-opts
+                     {:workflow/queue "q"
+                      :workflow/application-name "other-app"})
+                    :workflow-name "wf"
+                    :class-name "my.ns")))))))
 
 (deftest ->start-options-passthrough-test
   (testing "a pre-built StartWorkflowOptions is returned unchanged (identical)"
@@ -198,8 +272,12 @@
       (is (identical? built (core/->start-options built))))))
 
 (deftest ->enqueue-options-passthrough-test
-  (testing "a pre-built DBOSClient$EnqueueOptions is returned unchanged (identical)"
-    (let [^DBOSClient$EnqueueOptions built (DBOSClient$EnqueueOptions. "wf" "my.ns" "q")]
+  (testing "a pre-built EnqueueOptions is returned unchanged (identical)"
+    (let [built (EnqueueOptions. "wf" "my.ns" (QueueName. "q"))]
+      (is (identical? built (core/->enqueue-options built)))))
+
+  (testing "a pre-built legacy DBOSClient$EnqueueOptions is returned unchanged (identical)"
+    (let [built (DBOSClient$EnqueueOptions. "wf" "my.ns" "q")]
       (is (identical? built (core/->enqueue-options built))))))
 
 ;; -- ->workflow-opts (start/enqueue caller surfaces) --------------------------
@@ -218,16 +296,22 @@
             :delay nil
             :app-version nil
             :deadline nil
-            :queue-partition-key nil}
+            :queue-partition-key nil
+            :application-name "other-app"}
            (core/->workflow-opts {:workflow/id "wf-1"
                                   :workflow/queue "my-queue"
                                   :workflow/deduplication-id "dd"
-                                  :workflow/priority 2})))))
+                                  :workflow/priority 2
+                                  :workflow/application-name "other-app"})))))
 
 (deftest ->workflow-opts-queue-instance-test
   (testing ":workflow/queue accepts a Queue instance, normalized to its name"
     (is (= "qname"
            (:queue (core/->workflow-opts {:workflow/queue (Queue. "qname")})))))
+
+  (testing ":workflow/queue accepts a QueueName instance, normalized to its value"
+    (is (= "qname"
+           (:queue (core/->workflow-opts {:workflow/queue (QueueName. "qname")})))))
 
   (testing "an invalid queue value throws"
     (is (thrown? clojure.lang.ExceptionInfo
@@ -238,7 +322,15 @@
     (let [^StartWorkflowOptions built (.withWorkflowId (StartWorkflowOptions.) "wf-b")
           opts (core/->workflow-opts built)]
       (is (contains? opts :dbos.core/built))
-      (is (identical? built (::core/built opts))))))
+      (is (identical? built (::core/built opts)))))
+
+  (testing "a pre-built EnqueueOptions is wrapped under ::core/built"
+    (let [built (EnqueueOptions. "wf" "my.ns" (QueueName. "q"))]
+      (is (= {::core/built built} (core/->workflow-opts built)))))
+
+  (testing "a pre-built legacy DBOSClient$EnqueueOptions is wrapped under ::core/built"
+    (let [built (DBOSClient$EnqueueOptions. "wf" "my.ns" "q")]
+      (is (identical? built (::core/built (core/->workflow-opts built)))))))
 
 (deftest ->start-options-on-built-opts-test
   (testing "the built object from ->workflow-opts feeds ->start-options unchanged"
@@ -252,12 +344,14 @@
                                       :workflow/queue ""
                                       :workflow/deduplication-id ""
                                       :workflow/app-version ""
-                                      :workflow/queue-partition-key ""})]
+                                      :workflow/queue-partition-key ""
+                                      :workflow/application-name ""})]
       (is (nil? (:workflow-id opts)))
       (is (nil? (:queue opts)))
       (is (nil? (:deduplication-id opts)))
       (is (nil? (:app-version opts)))
-      (is (nil? (:queue-partition-key opts)))))
+      (is (nil? (:queue-partition-key opts)))
+      (is (nil? (:application-name opts)))))
 
   (testing "a whitespace-only string is also treated as blank"
     (is (nil? (:workflow-id (core/->workflow-opts {:workflow/id "  "})))))
@@ -289,6 +383,107 @@
     (is (instance? StartWorkflowOptions
                    (core/->start-options (core/->workflow-opts {}))))))
 
+;; -- enqueue / start option guards (no live DB) -------------------------------
+
+(defn- thrown-data
+  "ex-data of the ExceptionInfo `f` throws, or ::no-throw."
+  [f]
+  (try (f) ::no-throw
+       (catch clojure.lang.ExceptionInfo e (ex-data e))))
+
+(deftest resolve-enqueue-options-test
+  (testing "a namespaced keyword targets its (workflowName, className) identity"
+    (let [^EnqueueOptions opts (core/resolve-enqueue-options
+                                nil :my.ns/wf {:workflow/id "wf-1" :workflow/queue "q"}
+                                ::missing-queue)]
+      (is (= ["wf" "my.ns" "q" "wf-1"]
+             [(.workflowName opts) (.className opts) (.queueName opts) (.workflowId opts)]))))
+
+  (testing "a String target is a name-only workflow (no className)"
+    (let [^EnqueueOptions opts (core/resolve-enqueue-options
+                                nil "py_workflow" {:workflow/queue (QueueName. "q")}
+                                ::missing-queue)]
+      (is (= ["py_workflow" nil "q"]
+             [(.workflowName opts) (.className opts) (.queueName opts)]))))
+
+  (testing "an invalid target throws :dbos.core/invalid-workflow-target"
+    (doseq [target [nil :bare "" "  " 'my.ns/wf 42]]
+      (is (= :dbos.core/invalid-workflow-target
+             (:error/type (thrown-data #(core/resolve-enqueue-options
+                                         nil target {:workflow/queue "q"} ::missing-queue))))
+          (pr-str target))))
+
+  (testing "a missing queue throws with the caller's error type"
+    (is (= {:error/type ::missing-queue :workflow/key :my.ns/wf :workflow/id "wf-1"}
+           (thrown-data #(core/resolve-enqueue-options nil :my.ns/wf "wf-1" ::missing-queue))))
+    (is (= ::missing-queue
+           (:error/type (thrown-data #(core/resolve-enqueue-options
+                                       nil :my.ns/wf {:workflow/id "wf-1"} ::missing-queue))))))
+
+  (testing ":workflow/app-version :latest is resolved against dbos-or-client"
+    (let [stub (with-meta {} {`core/-get-latest-app-version
+                              (fn [_] (VersionInfo. "v9" "name" nil nil nil))})
+          ^EnqueueOptions opts (core/resolve-enqueue-options
+                                stub :my.ns/wf {:workflow/queue "q" :workflow/app-version :latest}
+                                ::missing-queue)]
+      (is (= "v9" (.appVersion opts)))))
+
+  (testing "pre-built EnqueueOptions / legacy options are returned verbatim"
+    (doseq [built [(EnqueueOptions. "wf" "my.ns" (QueueName. "q"))
+                   (DBOSClient$EnqueueOptions. "wf" "my.ns" "q")]]
+      (is (identical? built (core/resolve-enqueue-options nil :my.ns/wf built ::missing-queue)))))
+
+  (testing "a pre-built StartWorkflowOptions is rejected"
+    (is (= :dbos.core/invalid-options
+           (:error/type (thrown-data #(core/resolve-enqueue-options
+                                       nil :my.ns/wf (StartWorkflowOptions.) ::missing-queue)))))))
+
+(deftest enqueue-workflow!-guards-test
+  ;; Every guard throws before DBOS is touched, so no instance is needed.
+  (testing "a missing queue throws :dbos.core/missing-queue"
+    (is (= :dbos.core/missing-queue
+           (:error/type (thrown-data #(core/enqueue-workflow! nil :my.ns/wf "wf-1" {}))))))
+
+  (testing "an invalid target throws"
+    (is (= :dbos.core/invalid-workflow-target
+           (:error/type (thrown-data #(core/enqueue-workflow! nil :bare {:workflow/queue "q"} {}))))))
+
+  (testing "StartWorkflowOptions and legacy DBOSClient$EnqueueOptions are rejected"
+    (doseq [built [(StartWorkflowOptions.) (DBOSClient$EnqueueOptions. "wf" "my.ns" "q")]]
+      (is (= :dbos.core/invalid-options
+             (:error/type (thrown-data #(core/enqueue-workflow! nil :my.ns/wf built {}))))
+          (str (class built))))))
+
+(deftest client-enqueue-workflow!-guards-test
+  (testing "a missing queue keeps the client's :dbos.client/missing-queue"
+    (is (= :dbos.client/missing-queue
+           (:error/type (thrown-data #(client/enqueue-workflow! nil :my.ns/wf "wf-1" {}))))))
+
+  (testing "a StartWorkflowOptions can't be enqueued via the client"
+    (let [data (thrown-data #(client/enqueue-workflow! nil :my.ns/wf (StartWorkflowOptions.) {}))]
+      (is (= :dbos.core/invalid-options (:error/type data))))))
+
+(deftest create-client-missing-source-test
+  ;; Throws before any connection is attempted, so no live DB is needed.
+  (testing "neither :datasource nor :database-url throws ex-info"
+    (is (= :dbos.client/missing-datasource
+           (:error/type (thrown-data #(client/create-client {:application-name "app-a"})))))))
+
+(deftest start-workflow!-enqueue-options-guard-test
+  (testing "pre-built enqueue options throw a clear ex-info, not a ClassCastException"
+    ;; An unlaunched instance never connects, so no live DB is needed.
+    (let [dbos (core/create {:config {:app-name "unit"
+                                      :database-url "jdbc:postgresql://localhost:1/none"
+                                      :db-user "u"
+                                      :db-password "p"}
+                             :workflows [{:workflow/key :unit/wf
+                                          :workflow/fn (fn [_ _])}]})]
+      (doseq [built [(EnqueueOptions. "wf" "unit" (QueueName. "q"))
+                     (DBOSClient$EnqueueOptions. "wf" "unit" "q")]]
+        (is (= :dbos.core/invalid-options
+               (:error/type (thrown-data #(core/start-workflow! dbos :unit/wf built {}))))
+            (str (class built)))))))
+
 ;; -- resolve-app-version ------------------------------------------------------
 
 (defn- app-versioned-stub
@@ -311,7 +506,7 @@
                  (core/resolve-app-version nil 42))))
 
   (testing ":latest resolves to the latest version-id via AppVersioned"
-    (let [stub (app-versioned-stub (VersionInfo. "v9" "name" nil nil))]
+    (let [stub (app-versioned-stub (VersionInfo. "v9" "name" nil nil nil))]
       (is (= "v9" (core/resolve-app-version stub :latest)))))
 
   (testing ":latest is best-effort — nil when there is no latest version"
@@ -328,7 +523,39 @@
       (is (instance? DBOSConfig cfg))
       (is (= "test-app" (.appName cfg)))
       (is (= "v1" (.appVersion cfg)))
-      (is (true? (.adminServer cfg))))))
+      (is (true? (.adminServer cfg)))))
+
+  (testing "maps the polling-concurrency and notification-coalesce knobs"
+    (let [interval (Duration/ofMillis 25)
+          ^DBOSConfig cfg (core/dbos-config {:app-name "test-app"
+                                             :database-polling-concurrency 4
+                                             :notification-coalesce-interval interval})]
+      (is (= 4 (.databasePollingConcurrency cfg)))
+      (is (= interval (.notificationCoalesceInterval cfg)))))
+
+  (testing "leaves both knobs to DBOS's defaults when absent"
+    (let [^DBOSConfig cfg (core/dbos-config {:app-name "test-app"})]
+      (is (nil? (.databasePollingConcurrency cfg)))
+      (is (nil? (.notificationCoalesceInterval cfg)))))
+
+  (testing "an interval below DBOS's 1ms minimum is rejected by DBOS"
+    (is (thrown? IllegalArgumentException
+                 (core/dbos-config {:app-name "test-app"
+                                    :notification-coalesce-interval
+                                    (Duration/ofNanos 1)})))))
+
+(deftest version-info->map-test
+  (testing "maps every VersionInfo component, including the application name"
+    (let [ts (Instant/parse "2030-01-01T00:00:00Z")]
+      (is (= {:version-id "v9"
+              :version-name "name"
+              :version-timestamp ts
+              :created-at ts
+              :application-name "my-app"}
+             (core/version-info->map (VersionInfo. "v9" "name" ts ts "my-app"))))))
+
+  (testing "nil maps to nil"
+    (is (nil? (core/version-info->map nil)))))
 
 ;; -- workflow-identity --------------------------------------------------------
 

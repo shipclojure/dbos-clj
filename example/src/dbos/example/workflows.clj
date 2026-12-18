@@ -36,6 +36,18 @@
      :child/workflow-id (.workflowId handle)
      :child/result @handle}))
 
+(defn enqueue-parent-workflow
+  "Enqueue a `dummy-workflow` child BY NAME on the queue and wait for it. No
+  child id is passed: DBOS derives one from the parent's and records the
+  enqueue as a parent step, so a replay won't enqueue it twice."
+  [{:keys [queue]} dbos input]
+  (let [handle (dbos/enqueue-workflow! dbos :dbos.example/dummy
+                                       {:workflow/queue queue}
+                                       input)]
+    {:workflow/status :completed
+     :child/workflow-id (.workflowId handle)
+     :child/result @handle}))
+
 (defn process-item-workflow
   "One unit of the fan-out: durably process a single `:item`."
   [_deps dbos {:keys [item]}]
@@ -78,6 +90,7 @@
 
 (derive :dbos.example.workflow/dummy :dbos/workflow)
 (derive :dbos.example.workflow/dummy-parent :dbos/workflow)
+(derive :dbos.example.workflow/enqueue-parent :dbos/workflow)
 (derive :dbos.example.workflow/process-item :dbos/workflow)
 (derive :dbos.example.workflow/fan-out :dbos/workflow)
 (derive :dbos.example.workflow/heartbeat :dbos/workflow)
@@ -91,6 +104,10 @@
   [_ deps]
   {:workflow/key :dbos.example/dummy-parent
    :workflow/fn (partial dummy-parent-workflow deps)})
+
+(defmethod ig/init-key :dbos.example.workflow/enqueue-parent [_ deps]
+  {:workflow/key :dbos.example/enqueue-parent
+   :workflow/fn (partial enqueue-parent-workflow deps)})
 
 (defmethod ig/init-key :dbos.example.workflow/process-item [_ deps]
   {:workflow/key :dbos.example/process-item

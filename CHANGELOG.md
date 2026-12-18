@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+Moves to dbos-transact-java 1.1.1 ([1.1.0 release notes](https://github.com/dbos-inc/dbos-transact-java/releases/tag/1.1.0), [1.1.1 release notes](https://github.com/dbos-inc/dbos-transact-java/releases/tag/1.1.1)). It can run alongside 0.7 executors during a rolling upgrade, and is the required step before 0.9 (DBOS 1.2). Read "Upgrading from 0.7 (DBOS 1.0 → 1.1)" in the README before rolling it out.
+
+### Added
+
+- `dbos.core/enqueue-workflow!` — enqueue a workflow by name on a queue from a DBOS instance, with no reference to its fn and no need for it to be registered locally (another process, another application sharing the system database, or another DBOS SDK). Called from a workflow body, the enqueue is recorded as a parent step and the child id is derived from the parent's, so replay doesn't enqueue it twice. Missing queue throws `:dbos.core/missing-queue`. See "Enqueuing by name" in the README.
+- Both `enqueue-workflow!` fns accept a String workflow name (no className) for workflows registered by non-Java SDKs. Java executors on DBOS 1.1 can't run those. Any other target throws `:dbos.core/invalid-workflow-target`.
+- `:workflow/timeout` accepts `:none`, `:inherit` or a `Timeout` instance, besides a `Duration`.
+- `:workflow/queue` accepts a `QueueName`.
+- `->enqueue-options` `:queue` accepts a name string, a `Queue` or a `QueueName`, the same forms as `:workflow/queue`.
+- `:workflow/application-name` (enqueue only) and `:application-name` on `->enqueue-options`, for targeting an application that shares the system database.
+- `create-client`: `:application-name` (scope the client to one application's rows) and `:use-listen-notify?`.
+- `dbos-config`: `:database-polling-concurrency` and `:notification-coalesce-interval`.
+- `dbos.query/list-workflows` filters: `:application-names` / `:application-name` and `:schedule-names` / `:schedule-name`.
+- `:application-name` and `:schedule-name` on status maps, `:application-name` on step and app-version maps.
+- `dbos.constants/status-delayed` (`"DELAYED"`).
+- The exported clj-kondo `:dbos-clj/step-body-violation` linter also flags `enqueue-workflow!` called from inside a step body.
+
+### Changed
+
+- Bump `dev.dbos/transact` 1.0.0 → 1.1.1. Don't pin it back to 1.1.0: 1.1.1 is what keeps transit payloads byte-for-byte through Conductor export/import between 1.1 and 1.2.
+- DBOS 1.1 behaviour you may notice: system DB migrations go up to 112 (`transact-cli` is gone, use `dbosctl migrate`); the computed app version now includes the app name; recovery re-enqueues orphaned `PENDING` workflows for any executor; negative `:workflow/priority` and half-configured queue rate limits are rejected; registering a queue, schedule or version another application owns throws `DBOSApplicationNameConflictException`; step maps' `:serialization` is now set (e.g. `"transit_json_verbose"`) instead of nil; scheduled workflows always use the configured serializer.
+- `DBOSClient` now defaults `useListenNotify` to false (before DBOS 1.1 it never took effect), and `create-client` checks the system DB schema version on connect.
+- **Breaking:** `->enqueue-options` returns a `dev.dbos.transact.EnqueueOptions` instead of a `DBOSClient$EnqueueOptions`, and throws when `:queue` is missing (ex-info with `:error/type :dbos.core/invalid-options`).
+- **Breaking:** status, step and app-version maps gained keys, so whole-map comparisons need updating.
+- **Breaking:** `dbos.constants/in-progress-statuses` and `all-statuses` include `"DELAYED"`.
+- `StartWorkflowOptions.timeout()` returns a `Timeout` rather than a `Duration` (a DBOS change).
+
+### Deprecated
+
+- Passing a pre-built `DBOSClient$EnqueueOptions` to `dbos.client/enqueue-workflow!` — still accepted, but the class is deprecated in DBOS. Use `dev.dbos.transact.EnqueueOptions` or an options map.
+- DBOS 1.1 deprecates in-memory `Queue` registration. `:queues` keeps working; dbos-clj moves to data-driven queue maps in 0.9.0.
+
+### Fixed
+
+- `start-workflow!` given pre-built enqueue options throws an `ex-info` (`:dbos.core/invalid-options`) instead of a `ClassCastException`.
+- `dbos.client/enqueue-workflow!` given a `StartWorkflowOptions` throws `:dbos.core/invalid-options` instead of a misleading missing-queue error.
+- `dbos.constants` was missing the `DELAYED` status.
+- An invalid `:workflow/timeout` value throws an `ex-info` instead of a `ClassCastException`.
+
 ## [0.7.0] - 2026-08-07
 
 ### Changed

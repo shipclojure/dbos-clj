@@ -11,6 +11,7 @@
 
  :dbos.example.workflow/dummy {:greeting "hello"}
  :dbos.example.workflow/dummy-parent {}
+ :dbos.example.workflow/enqueue-parent {:queue "dbos-example-queue"} ; must match system/queue-name
  :dbos.example.workflow/process-item {}
  :dbos.example.workflow/fan-out {:queue "dbos-example-queue"} ; must match system/queue-name
  :dbos.example.workflow/heartbeat {}

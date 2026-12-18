@@ -40,6 +40,7 @@
    "bad-nested-step-under-branch" :dbos-clj/nested-step
 
    "bad-start-workflow-in-step" :dbos-clj/step-body-violation
+   "bad-enqueue-workflow-in-step" :dbos-clj/step-body-violation
    "bad-set-event-in-step" :dbos-clj/step-body-violation
    "bad-workflow-sleep-in-step" :dbos-clj/step-body-violation
    "bad-get-event-in-step" :dbos-clj/step-body-violation})

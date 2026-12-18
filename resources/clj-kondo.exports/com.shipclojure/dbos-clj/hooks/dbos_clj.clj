@@ -207,6 +207,11 @@
                    (str "a step body is skipped on replay, so the child would "
                         "never be started again and parent linkage is lost")))
 
+(defn enqueue-workflow! [ctx]
+  (lint-body-only! ctx "enqueue-workflow!"
+                   (str "a step body is skipped on replay, so the child would "
+                        "never be enqueued again and parent linkage is lost")))
+
 (defn set-event! [ctx]
   (lint-body-only! ctx "set-event!"
                    "events are published by the workflow, not by a step"))

@@ -14,6 +14,7 @@
 
    ;; Workflow-body-only calls: flag them when they appear inside a step body.
    dbos.core/start-workflow! hooks.dbos-clj/start-workflow!
+   dbos.core/enqueue-workflow! hooks.dbos-clj/enqueue-workflow!
    dbos.core/set-event! hooks.dbos-clj/set-event!
    dbos.core/workflow-sleep hooks.dbos-clj/workflow-sleep
    dbos.core/get-event hooks.dbos-clj/get-event}}
@@ -33,8 +34,8 @@
   ;; DBOS steps cannot be nested.
   :dbos-clj/nested-step {:level :error}
 
-  ;; start-workflow! / set-event! / workflow-sleep / get-event called from
-  ;; inside a step body instead of the workflow body.
+  ;; start-workflow! / enqueue-workflow! / set-event! / workflow-sleep /
+  ;; get-event called from inside a step body instead of the workflow body.
   :dbos-clj/step-body-violation {:level :error}
 
   ;; `:ret` only, deliberately.

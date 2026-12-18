@@ -16,6 +16,10 @@
   "Workflow has been queued but not yet started execution."
   "ENQUEUED")
 
+(def status-delayed
+  "Workflow has been enqueued with a delay and is not yet eligible to be dequeued."
+  "DELAYED")
+
 (def status-success
   "Workflow completed successfully."
   "SUCCESS")
@@ -36,8 +40,8 @@
 ;; -----------
 
 (def in-progress-statuses
-  "Set of statuses indicating workflow is still running or queued."
-  #{status-pending status-enqueued})
+  "Set of statuses indicating workflow is still running, queued or delayed."
+  #{status-pending status-enqueued status-delayed})
 
 (def error-statuses
   "Set of statuses indicating workflow failed or was terminated."
@@ -51,6 +55,7 @@
   "Set of all possible DBOS workflow statuses."
   #{status-pending
     status-enqueued
+    status-delayed
     status-success
     status-error
     status-cancelled

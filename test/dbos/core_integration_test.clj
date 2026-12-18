@@ -18,7 +18,9 @@
    [dbos.query :as query]
    [dbos.test-system :as test-system :refer [*client* *instance*]])
   (:import
-   (dev.dbos.transact.workflow WorkflowHandle)))
+   (dev.dbos.transact DBOS DBOSClient$EnqueueOptions EnqueueOptions)
+   (dev.dbos.transact.workflow ForkOptions QueueName WorkflowHandle)
+   (java.time Duration)))
 
 (def ^:private example-queue-name test-system/queue-name)
 
@@ -102,6 +104,117 @@
         (is (= 1 (count rows)))
         (is (= wf-id (:workflow-id (first rows))))
         (is (= "SUCCESS" (:status (first rows))))))))
+
+(deftest ^:integration client-enqueue-timeout-test
+  (testing "a :workflow/timeout Duration on the map form enqueues and completes"
+    (let [wf-id (str "test-enqueue-timeout-" (random-uuid))
+          handle (client/enqueue-workflow! *client* :dbos.example/dummy
+                                           {:workflow/id wf-id
+                                            :workflow/queue example-queue-name
+                                            :workflow/timeout (Duration/ofMinutes 1)}
+                                           {:message "timed"})]
+      (is (= "timed" (:message @handle)))
+      (is (= wf-id (.workflowId handle))))))
+
+(deftest ^:integration client-enqueue-prebuilt-options-test
+  (let [{:keys [wf-name class-name]} (core/workflow-identity :dbos.example/dummy)]
+    (testing "a pre-built EnqueueOptions enqueues and completes"
+      (let [wf-id (str "test-enqueue-built-" (random-uuid))
+            built (.withWorkflowId (EnqueueOptions. ^String wf-name ^String class-name
+                                                    (QueueName. example-queue-name))
+                                   wf-id)
+            handle (client/enqueue-workflow! *client* :dbos.example/dummy built
+                                             {:message "built"})]
+        (is (= "built" (:message @handle)))
+        (is (= wf-id (.workflowId handle)))))
+
+    (testing "a pre-built legacy DBOSClient$EnqueueOptions still enqueues and completes"
+      (let [wf-id (str "test-enqueue-legacy-" (random-uuid))
+            built (.withWorkflowId (DBOSClient$EnqueueOptions. ^String wf-name ^String class-name
+                                                               ^String example-queue-name)
+                                   wf-id)
+            handle (client/enqueue-workflow! *client* :dbos.example/dummy built
+                                             {:message "legacy"})]
+        (is (= "legacy" (:message @handle)))
+        (is (= wf-id (.workflowId handle)))))))
+
+(deftest ^:integration core-enqueue-workflow-test
+  (testing "enqueues a workflow by keyword on the instance and completes"
+    (let [wf-id (str "test-core-enqueue-" (random-uuid))
+          handle (core/enqueue-workflow! *instance* :dbos.example/dummy
+                                         {:workflow/id wf-id
+                                          :workflow/queue example-queue-name}
+                                         {:message "core-enqueued"})]
+      (is (= "core-enqueued" (:message @handle)))
+      (is (= :completed (:workflow/status @handle)))
+      (is (= wf-id (.workflowId handle)))
+      (is (= example-queue-name
+             (:queue-name (query/get-workflow-status *instance* wf-id)))))))
+
+(deftest ^:integration enqueue-child-workflow-test
+  (let [wf-id (str "test-enqueue-parent-" (random-uuid))
+        start! #(core/start-workflow! *instance* :dbos.example/enqueue-parent wf-id
+                                      {:message "from-enqueue-parent"})
+        result @(start!)
+        child-id (:child/workflow-id result)]
+    (testing "the parent enqueues a child and derefs its result inline"
+      (is (= :completed (:workflow/status result)))
+      (is (= "from-enqueue-parent" (get-in result [:child/result :message]))))
+
+    (testing "the enqueue is recorded as a parent step carrying the child id"
+      (is (some #(= child-id (:child-workflow-id %))
+                (query/list-workflow-steps *instance* wf-id))))
+
+    (testing "the child is linked to the parent and ran on the queue"
+      (is (= {:parent-workflow-id wf-id :queue-name example-queue-name :status "SUCCESS"}
+             (select-keys (query/get-workflow-status *instance* child-id)
+                          [:parent-workflow-id :queue-name :status]))))
+
+    ;; NOTE: this only proves same-id idempotency — DBOS returns the already
+    ;; completed parent's recorded output without running its body again. It
+    ;; does NOT prove the enqueue step itself is replay-safe; see
+    ;; `enqueue-child-workflow-replay-test` for that.
+    (testing "re-starting the completed parent returns the recorded result, no duplicate"
+      (is (= result @(start!)))
+      (is (= 1 (count (query/list-workflows *instance*
+                                            {:workflow-id-prefix wf-id
+                                             :workflow-name "dummy"})))))))
+
+(deftest ^:integration enqueue-child-workflow-replay-test
+  ;; Forking a completed parent at a later step re-executes its body from
+  ;; there, with the earlier steps' recorded outputs copied over — the same
+  ;; replay a crash recovery performs. If the in-workflow `enqueue-workflow!`
+  ;; were not recorded as a parent step, the second run would enqueue a second
+  ;; child (id `<fork-id>-<function-id>`) and run it again.
+  (let [wf-id (str "test-enqueue-replay-" (random-uuid))
+        fork-id (str wf-id "-fork")
+        result @(core/start-workflow! *instance* :dbos.example/enqueue-parent wf-id
+                                      {:message "replay"})
+        child-id (:child/workflow-id result)
+        enqueue-step (->> (query/list-workflow-steps *instance* wf-id)
+                          (filter #(= child-id (:child-workflow-id %)))
+                          first)
+        dummy-rows #(query/list-workflows *instance*
+                                          {:workflow-id-prefix wf-id
+                                           :workflow-name "dummy"})]
+    (testing "the child id is derived deterministically from the parent id"
+      (is (= (str wf-id "-" (:function-id enqueue-step)) child-id)))
+
+    (testing "exactly one child exists before the replay"
+      (is (= [child-id] (mapv :workflow-id (dummy-rows)))))
+
+    (let [forked-result @(core/add-derefable
+                          (.forkWorkflow ^DBOS *instance* ^String wf-id
+                                         (int (inc (:function-id enqueue-step)))
+                                         (.withForkedWorkflowId (ForkOptions.) fork-id)))]
+      (testing "the forked parent re-ran its body but resolved to the original child"
+        (is (= child-id (:child/workflow-id forked-result)))
+        (is (= (:child/result result) (:child/result forked-result))
+            "same child result (same stamp-id): the child did not run again")
+        (is (= "SUCCESS" (:status (query/get-workflow-status *instance* fork-id)))))
+
+      (testing "still exactly one child row — no second enqueue"
+        (is (= [child-id] (mapv :workflow-id (dummy-rows))))))))
 
 (deftest ^:integration fan-out-workflow-test
   (let [wf-id (str "test-fanout-" (random-uuid))
