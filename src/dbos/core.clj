@@ -4,11 +4,13 @@
    [dbos.serializer :as serializer]
    [taoensso.trove :as trove])
   (:import
-   (dev.dbos.transact DBOS DBOSClient DBOSClient$EnqueueOptions StartWorkflowOptions)
+   (dev.dbos.transact DBOS DBOSClient DBOSClient$EnqueueOptions EnqueueOptions
+                      StartWorkflowOptions)
    (dev.dbos.transact.config DBOSConfig)
    (dev.dbos.transact.execution ThrowingRunnable ThrowingSupplier)
    (dev.dbos.transact.internal DBOSIntegration)
-   (dev.dbos.transact.workflow Queue StepOptions VersionInfo WorkflowHandle WorkflowSchedule)
+   (dev.dbos.transact.workflow Queue QueueName StepOptions Timeout VersionInfo
+                               WorkflowHandle WorkflowSchedule)
    (java.time Duration Instant)))
 
 (defn- non-blank
@@ -165,12 +167,27 @@
 
 ;; -- Options builders ---------------------------------------------------------
 
+(defn- ->timeout
+  "Coerce a timeout value to a Timeout: a Duration (explicit timeout), `:none`
+  (explicitly no timeout), `:inherit` (inherit the parent workflow's timeout),
+  or a Timeout instance (passed through)."
+  ^Timeout
+  [x]
+  (cond
+    (instance? Timeout x) x
+    (instance? Duration x) (Timeout/of ^Duration x)
+    (= :none x) (Timeout/none)
+    (= :inherit x) (Timeout/inherit)
+    :else (throw (ex-info "timeout must be a Duration, :none, :inherit or a Timeout instance"
+                          {:timeout x}))))
+
 (defn ->start-options
   "Build StartWorkflowOptions from a map (or pass a pre-built
   StartWorkflowOptions straight through unchanged):
   - `:workflow-id` - The id for the workflow instance,
   - `:queue` (name, optional),
-  - `:timeout` (Duration),
+  - `:timeout` - a Duration, `:none` (explicitly no timeout), `:inherit`
+    (inherit the parent workflow's timeout) or a Timeout instance,
   - `:deduplication-id` (optional) - ID used to deduplicate the workflow. Separate than `:workflow-id`,
   - `:priority` (int, lower runs first),
   - `:delay` (Duration),
@@ -187,44 +204,7 @@
       (cond-> (StartWorkflowOptions.)
         workflow-id (.withWorkflowId ^String workflow-id)
         queue (.withQueue ^String queue)
-        timeout (.withTimeout ^Duration timeout)
-        deduplication-id (.withDeduplicationId ^String deduplication-id)
-        priority (.withPriority (int priority))
-        delay-duration (.withDelay ^Duration delay-duration)
-        app-version (.withAppVersion ^String app-version)
-        deadline (.withDeadline ^Instant deadline)
-        queue-partition-key (.withQueuePartitionKey ^String queue-partition-key)))))
-
-(defn ->enqueue-options
-  "Build DBOSClient$EnqueueOptions (for enqueuing via the client) from a map (or
-  pass a pre-built DBOSClient$EnqueueOptions straight through unchanged):
-  - `:workflow-name` (required),
-  - `:class-name` (required - the DBOS className the worker registered under),
-  - `:queue` (name) - optional here at the builder, but REQUIRED by
-    `enqueue-workflow!`,
-  - `:workflow-id` - The id for the workflow instance,
-  - `:timeout` (Duration),
-  - `:deduplication-id` (optional) - ID used to deduplicate the workflow. Separate than `:workflow-id`,
-  - `:priority` (int, lower runs first),
-  - `:delay` (Duration),
-  - `:app-version` (String) - pin the workflow to a specific application version,
-  - `:deadline` (Instant),
-  - `:queue-partition-key` (String).
-
-  The (:workflow-name, :class-name) pair typically comes from
-  `workflow-identity`, so enqueue targets the exact (workflowName, className)
-  the worker registered under."
-  ^DBOSClient$EnqueueOptions
-  [x]
-  (if (instance? DBOSClient$EnqueueOptions x)
-    x
-    (let [{:keys [workflow-name class-name queue workflow-id timeout
-                  deduplication-id priority app-version deadline
-                  queue-partition-key]
-           delay-duration :delay} x]
-      (cond-> (DBOSClient$EnqueueOptions. ^String workflow-name ^String class-name ^String queue)
-        workflow-id (.withWorkflowId ^String workflow-id)
-        timeout (.withTimeout ^Duration timeout)
+        timeout (.withTimeout (->timeout timeout))
         deduplication-id (.withDeduplicationId ^String deduplication-id)
         priority (.withPriority (int priority))
         delay-duration (.withDelay ^Duration delay-duration)
@@ -238,20 +218,89 @@
     (nil? queue) nil
     (string? queue) queue
     (instance? Queue queue) (.name ^Queue queue)
-    :else (throw (ex-info "queue must be a name string or a Queue instance"
+    (instance? QueueName queue) (.value ^QueueName queue)
+    :else (throw (ex-info "queue must be a name string, a Queue or a QueueName instance"
                           {:queue queue}))))
+
+(defn ->enqueue-options
+  "Build an EnqueueOptions (for `enqueue-workflow!`, here or via the client)
+  from a map, or pass a pre-built EnqueueOptions straight through unchanged. A
+  pre-built legacy DBOSClient$EnqueueOptions is also passed through, but that
+  class is deprecated in DBOS — prefer EnqueueOptions. Map keys:
+  - `:workflow-name` (required),
+  - `:class-name` - the DBOS className the worker registered under (nil for a
+    name-only target),
+  - `:queue` (required) - a name string, a Queue or a QueueName instance, the
+    same forms `:workflow/queue` accepts. Throws ex-info with :error/type
+    :dbos.core/invalid-options when missing,
+  - `:workflow-id` - The id for the workflow instance,
+  - `:timeout` - a Duration, `:none` (explicitly no timeout), `:inherit`
+    (inherit the parent workflow's timeout) or a Timeout instance,
+  - `:deduplication-id` (optional) - ID used to deduplicate the workflow. Separate than `:workflow-id`,
+  - `:priority` (int, lower runs first),
+  - `:delay` (Duration),
+  - `:app-version` (String) - pin the workflow to a specific application version,
+  - `:deadline` (Instant) - can't be combined with an explicit `:timeout` (a
+    Duration or `Timeout/of`): throws ex-info with :error/type
+    :dbos.core/invalid-options. `:none` and `:inherit` are fine,
+  - `:queue-partition-key` (String),
+  - `:application-name` (String) - the DBOS application the workflow belongs
+    to, when several apps share one system database.
+
+  The (:workflow-name, :class-name) pair typically comes from
+  `workflow-identity`, so enqueue targets the exact (workflowName, className)
+  the worker registered under."
+  [x]
+  (if (or (instance? EnqueueOptions x)
+          (instance? DBOSClient$EnqueueOptions x))
+    x
+    (let [{:keys [workflow-name class-name queue workflow-id timeout
+                  deduplication-id priority app-version deadline
+                  queue-partition-key application-name]
+           delay-duration :delay} x
+          queue-str (queue-name queue)]
+      (when-not queue-str
+        (throw (ex-info "->enqueue-options requires a :queue"
+                        {:error/type ::invalid-options
+                         :options x})))
+      ;; DBOS' EnqueueOptions record rejects an explicit timeout together with
+      ;; a deadline (a raw IllegalArgumentException); surface it as ex-info
+      ;; like every other validation here. :none and :inherit are fine.
+      (when (and deadline timeout
+                 (not (contains? #{(Timeout/none) (Timeout/inherit)}
+                                 (->timeout timeout))))
+        (throw (ex-info "an explicit :timeout (a Duration) can't be combined with a :deadline - use :none or :inherit, or drop one of them"
+                        {:error/type ::invalid-options
+                         :timeout timeout
+                         :deadline deadline})))
+      (cond-> (EnqueueOptions. ^String workflow-name ^String class-name
+                               (QueueName. ^String queue-str))
+        workflow-id (.withWorkflowId ^String workflow-id)
+        timeout (.withTimeout (->timeout timeout))
+        deduplication-id (.withDeduplicationId ^String deduplication-id)
+        priority (.withPriority (int priority))
+        delay-duration (.withDelay ^Duration delay-duration)
+        app-version (.withAppVersion ^String app-version)
+        deadline (.withDeadline ^Instant deadline)
+        queue-partition-key (.withQueuePartitionKey ^String queue-partition-key)
+        application-name (.withApplicationName ^String application-name)))))
 
 (defn ->workflow-opts
   "Normalize the id-or-opts arg accepted by `start-workflow!` /
   `enqueue-workflow!` into the internal options map the builders take. Accepts:
   - a bare workflow-id string,
-  - a pre-built StartWorkflowOptions or DBOSClient$EnqueueOptions (returned
-    wrapped as `{:dbos.core/built <obj>}` so callers can forward it verbatim), or
-  - a map keyed with :workflow/id, :workflow/queue (name string or Queue
-    instance), :workflow/timeout, :workflow/deduplication-id,
+  - a pre-built StartWorkflowOptions, EnqueueOptions or (deprecated)
+    DBOSClient$EnqueueOptions (returned wrapped as `{:dbos.core/built <obj>}`
+    so callers can forward it verbatim), or
+  - a map keyed with :workflow/id, :workflow/queue (name string, Queue or
+    QueueName instance), :workflow/timeout (a Duration, :none for explicitly
+    no timeout, :inherit to inherit the parent workflow's timeout, or a Timeout
+    instance), :workflow/deduplication-id,
     :workflow/priority, :workflow/delay, :workflow/app-version (a String or the
     keyword sentinel :latest, passed through unresolved), :workflow/deadline
-    (Instant), :workflow/queue-partition-key.
+    (Instant), :workflow/queue-partition-key, :workflow/application-name
+    (enqueue-only: honoured by `->enqueue-options`, ignored by
+    `->start-options` since StartWorkflowOptions has no application name).
 
   Blank string values become nil (absent) rather than reaching the option
   record ctors, which throw on empty strings.
@@ -263,6 +312,7 @@
   [id-or-opts]
   (cond
     (or (instance? StartWorkflowOptions id-or-opts)
+        (instance? EnqueueOptions id-or-opts)
         (instance? DBOSClient$EnqueueOptions id-or-opts))
     {::built id-or-opts}
 
@@ -271,7 +321,8 @@
 
     :else
     (let [{:workflow/keys [id queue timeout deduplication-id priority
-                           app-version deadline queue-partition-key]
+                           app-version deadline queue-partition-key
+                           application-name]
            delay-duration :workflow/delay} id-or-opts]
       {:workflow-id (non-blank id)
        :queue (non-blank (queue-name queue))
@@ -283,7 +334,8 @@
                       :latest
                       (non-blank app-version))
        :deadline deadline
-       :queue-partition-key (non-blank queue-partition-key)})))
+       :queue-partition-key (non-blank queue-partition-key)
+       :application-name (non-blank application-name)})))
 
 ;; -- Application-version targeting --------------------------------------------
 
@@ -329,7 +381,8 @@
     {:version-id (.versionId vi)
      :version-name (.versionName vi)
      :version-timestamp (.versionTimestamp vi)
-     :created-at (.createdAt vi)}))
+     :created-at (.createdAt vi)
+     :application-name (.applicationName vi)}))
 
 (defn get-latest-app-version
   "Latest application version as a map (or nil). `dbos-or-client` is a DBOS or a
@@ -405,6 +458,91 @@
   []
   (DBOS/workflowId))
 
+;; -- Enqueueing (DBOS instance or DBOSClient) ---------------------------------
+
+(defprotocol WorkflowEnqueuer
+  "The enqueue step of `enqueue-workflow!`, satisfied by both DBOS and
+  DBOSClient. `opts` is what `resolve-enqueue-options` built."
+  ;; Metadata extension for the same reason as AppVersioned: plain-map stubs
+  ;; that survive a REPL reload.
+  :extend-via-metadata true
+  (-enqueue-workflow! [this opts args]
+    "Enqueue with the resolved `opts` and the Object[] `args`; returns the
+    raw WorkflowHandle.")
+  (-missing-queue-type [this]
+    "The :error/type thrown when an enqueue has no queue."))
+
+(extend-protocol WorkflowEnqueuer
+  DBOS
+  (-enqueue-workflow! [this opts args]
+    (when (instance? DBOSClient$EnqueueOptions opts)
+      (throw (ex-info "DBOSClient$EnqueueOptions is client-only (and deprecated) - pass an EnqueueOptions or an options map"
+                      {:error/type ::invalid-options
+                       :options opts})))
+    ;; Inside a workflow body DBOS records this as a parent step, which is what
+    ;; makes the enqueue replay-safe.
+    (.enqueueWorkflow ^DBOS this ^EnqueueOptions opts ^objects args))
+  (-missing-queue-type [_] ::missing-queue)
+
+  DBOSClient
+  (-enqueue-workflow! [this opts args]
+    (if (instance? DBOSClient$EnqueueOptions opts)
+      ;; Legacy (deprecated) overload, kept for pre-built legacy options.
+      (.enqueueWorkflow ^DBOSClient this ^DBOSClient$EnqueueOptions opts ^objects args)
+      (.enqueueWorkflow ^DBOSClient this ^EnqueueOptions opts ^objects args)))
+  (-missing-queue-type [_] :dbos.client/missing-queue))
+
+(defn- enqueue-target
+  "Resolve an enqueue target to its `{:wf-name .. :class-name ..}` identity: a
+  namespaced keyword maps via `workflow-identity`, as everywhere else; a
+  non-blank String is a name-only target (no :class-name), for workflows
+  registered by SDKs that look workflows up by name alone. Anything else throws
+  ex-info with :error/type :dbos.core/invalid-workflow-target."
+  [wf-target]
+  (cond
+    (qualified-keyword? wf-target) (workflow-identity wf-target)
+    (non-blank (when (string? wf-target) wf-target)) {:wf-name wf-target}
+    :else (throw (ex-info "workflow target must be a namespaced keyword or a non-blank workflow name string"
+                          {:error/type ::invalid-workflow-target
+                           :workflow/target wf-target}))))
+
+(defn ^:no-doc resolve-enqueue-options
+  "Build the options `enqueue-workflow!` hands to DBOS: validate `wf-target`
+  (see `enqueue-workflow!`), normalize `id-or-opts` via `->workflow-opts`,
+  require a queue (throwing ex-info whose :error/type comes from
+  `-missing-queue-type` on `dbos-or-client`: :dbos.core/missing-queue for a
+  DBOS, :dbos.client/missing-queue for a DBOSClient), resolve
+  :workflow/app-version :latest against `dbos-or-client`, and build an
+  EnqueueOptions.
+
+  A pre-built EnqueueOptions or legacy DBOSClient$EnqueueOptions is returned
+  verbatim; a pre-built StartWorkflowOptions can't be enqueued and throws
+  ex-info with :error/type :dbos.core/invalid-options."
+  [dbos-or-client wf-target id-or-opts]
+  (let [{:keys [wf-name class-name]} (enqueue-target wf-target)
+        {built ::built :keys [workflow-id queue] :as opts} (->workflow-opts id-or-opts)]
+    (cond
+      (instance? StartWorkflowOptions built)
+      (throw (ex-info "StartWorkflowOptions can't be used to enqueue a workflow - pass an EnqueueOptions or an options map"
+                      {:error/type ::invalid-options
+                       :workflow/target wf-target
+                       :options built}))
+
+      built built
+
+      (nil? queue)
+      (throw (ex-info "enqueue-workflow! requires a queue - set :workflow/queue"
+                      {:error/type (-missing-queue-type dbos-or-client)
+                       :workflow/key wf-target
+                       :workflow/id workflow-id}))
+
+      :else
+      (->enqueue-options
+       (-> opts
+           (assoc :workflow-name wf-name
+                  :class-name class-name)
+           (update :app-version #(resolve-app-version dbos-or-client %)))))))
+
 ;; -- Configuration ------------------------------------------------------------
 
 (defn dbos-config
@@ -442,6 +580,14 @@
   - :use-listen-notify?          boolean; use Postgres LISTEN/NOTIFY for queue
                                  wakeups (DBOS enables this by default)
   - :enable-patching?            boolean; toggle DBOS workflow patching support
+  - :database-polling-concurrency
+                                 int; how many concurrent database polls DBOS
+                                 may run (DBOS picks a default when unset)
+  - :notification-coalesce-interval
+                                 a `java.time.Duration` over which DBOS
+                                 coalesces LISTEN/NOTIFY wakeups (DBOS default
+                                 10ms; below the 1ms minimum DBOS throws
+                                 IllegalArgumentException)
   - :conductor                   optional {:domain .. :api-key ..
                                  :executor-metadata {..}} for DBOS Conductor"
   ^DBOSConfig
@@ -449,6 +595,7 @@
            app-name app-version executor-id serializer
            schema listen-queues admin-server? admin-server-port
            scheduler-polling-interval use-listen-notify? enable-patching?
+           database-polling-concurrency notification-coalesce-interval
            conductor]}]
   (cond-> (-> (DBOSConfig/defaults app-name)
               (.withSerializer (or serializer (serializer/transit-serializer))))
@@ -466,6 +613,10 @@
     scheduler-polling-interval (.withSchedulerPollingInterval ^Duration scheduler-polling-interval)
     (some? use-listen-notify?) (.withUseListenNotify (boolean use-listen-notify?))
     (some? enable-patching?) (.withEnablePatching (boolean enable-patching?))
+    database-polling-concurrency (.withDatabasePollingConcurrency
+                                  (Integer/valueOf (int database-polling-concurrency)))
+    notification-coalesce-interval (.withNotificationCoalesceInterval
+                                    ^Duration notification-coalesce-interval)
     (:domain conductor)      (.withConductorDomain ^String (:domain conductor))
     (:api-key conductor)     (.withConductorKey ^String (:api-key conductor))
     (:executor-metadata conductor) (.withConductorExecutorMetadata
@@ -639,8 +790,16 @@
 
     (let [normalized (->workflow-opts id-or-opts)
           built (::built normalized)
-          start-opts (if built
+          start-opts (cond
+                       (instance? StartWorkflowOptions built) built
+
                        built
+                       (throw (ex-info "start-workflow! takes StartWorkflowOptions, not enqueue options - use enqueue-workflow! or an options map"
+                                       {:error/type ::invalid-options
+                                        :workflow/key wf-key
+                                        :options built}))
+
+                       :else
                        (->start-options
                         (update normalized :app-version
                                 #(resolve-app-version dbos %))))]
@@ -649,6 +808,57 @@
                                  registered
                                  (object-array [input])
                                  start-opts)))))
+
+(defn enqueue-workflow!
+  "Enqueue a workflow BY NAME on a queue, returning a deref-able WorkflowHandle
+  (@handle blocks for the result).
+
+  Unlike `start-workflow!` it needs no reference to the workflow fn, and the
+  workflow need NOT be registered on this instance: it can target a workflow
+  registered by another process or another application sharing the system
+  database, or one written with another DBOS SDK (Python/TS/Go).
+
+  Works on both a DBOS instance (an executor) and a DBOSClient (a process that
+  runs no executor, e.g. a web tier) — `dbos.client/enqueue-workflow!` is the
+  same function.
+
+  Called from INSIDE another workflow's body (DBOS instance) it behaves like
+  `start-workflow!`: the enqueue is recorded as a step of the parent, and the
+  child (absent an explicit id) gets an id derived from the parent's, so
+  replaying the parent returns the recorded child instead of enqueuing it
+  twice. Do so on the workflow thread in deterministic order (mapv, never
+  pmap/future) — replay depends on it.
+
+  - `dbos-or-client` the DBOS instance returned by `create`, or a DBOSClient
+                 (see `dbos.client/create-client`)
+  - `wf-target`  a namespaced keyword (the workflow's registration key, giving
+                 its workflowName + className), or a non-blank String workflow
+                 name with no className — for workflows registered by
+                 other-language SDKs, which look workflows up by name alone.
+                 NOTE: a Java executor in DBOS 1.1 can't run a workflow
+                 enqueued without a className (NPE on dequeue; fixed in 1.2 as
+                 DBOSWorkflowFunctionNotFoundException), so the String form is
+                 for non-Java targets only
+  - `id-or-opts` a workflow-id string, an options map (see `->workflow-opts`),
+                 or a pre-built EnqueueOptions (forwarded verbatim). A queue is
+                 REQUIRED for the string/map forms — set :workflow/queue (a
+                 name string, Queue or QueueName instance); without one it
+                 throws ex-info with :error/type :dbos.core/missing-queue
+                 (:dbos.client/missing-queue for a DBOSClient). A
+                 StartWorkflowOptions is rejected with ex-info
+                 :dbos.core/invalid-options, and so is a legacy
+                 DBOSClient$EnqueueOptions on a DBOS instance (a DBOSClient
+                 still accepts it, but the class is deprecated in DBOS)
+  - `input`      the single serializable workflow argument
+
+  (enqueue-workflow! dbos-or-client :my/wf
+                     {:workflow/id \"wf-1\" :workflow/queue \"my-queue\"}
+                     {:some \"input\"})"
+  ^WorkflowHandle
+  [dbos-or-client wf-target id-or-opts input]
+  (let [opts (resolve-enqueue-options dbos-or-client wf-target id-or-opts)]
+    (add-derefable
+     (-enqueue-workflow! dbos-or-client opts (object-array [input])))))
 
 (defn apply-schedules!
   "Install a WorkflowSchedule for every definition carrying a :workflow/schedule.

@@ -9,14 +9,29 @@
                                WorkflowState
                                WorkflowStatus)))
 
+(defn- ->coll
+  "Normalise a list-style filter value: nil -> [], a collection -> a vector of
+  it, anything else (e.g. a single string) -> a one-element vector."
+  [x]
+  (cond
+    (nil? x) []
+    (coll? x) (vec x)
+    :else [x]))
+
 (defn ->list-workflows-input
-  "Build a ListWorkflowsInput from a map. Supported keys:
-   - :workflow-ids       - Collection of workflow UUIDs to query
+  "Build a ListWorkflowsInput from a map. Supported keys.
+
+  List-style filters (:workflow-ids, :statuses, :executor-ids,
+  :application-names, :schedule-names) each take ONE value or a collection of
+  them; a single string is the same as a one-element vector.
+
+   - :workflow-ids       - Workflow UUID(s) to query
    - :workflow-name      - Filter by workflow function name
-   - :statuses           - Collection of status strings (PENDING, ERROR, etc.)
-   - :status             - Single status string
+   - :statuses           - Status string(s) (PENDING, ERROR, etc.)
+   - :status             - DEPRECATED alias of :statuses, still honoured and
+                           merged into it; use :statuses
    - :queue-name         - Filter by queue name
-   - :executor-ids       - Collection of executor IDs
+   - :executor-ids       - Executor ID(s)
    - :start-time         - OffsetDateTime for created_at >= filter
    - :end-time           - OffsetDateTime for created_at <= filter
    - :limit              - Max results to return
@@ -24,18 +39,21 @@
    - :sort-desc?         - Sort by creation time descending
    - :load-input?        - Include workflow inputs in result
    - :load-output?       - Include workflow outputs in result
-   - :workflow-id-prefix - Filter by workflow-id prefix"
+   - :workflow-id-prefix - Filter by workflow-id prefix
+   - :application-names  - DBOS application name(s)
+   - :schedule-names     - Schedule name(s) (scheduled workflows)"
   ^ListWorkflowsInput
   [m]
-  (let [statuses (concat (:statuses m)
-                         (when-let [s (:status m)] [s]))
-        states (mapv #(WorkflowState/valueOf %) statuses)]
+  (let [states (mapv #(WorkflowState/valueOf %)
+                     (concat (->coll (:statuses m)) (->coll (:status m))))
+        application-names (->coll (:application-names m))
+        schedule-names (->coll (:schedule-names m))]
     (cond-> (ListWorkflowsInput.)
-      (:workflow-ids m) (.withWorkflowIds ^java.util.List (vec (:workflow-ids m)))
+      (:workflow-ids m) (.withWorkflowIds ^java.util.List (->coll (:workflow-ids m)))
       (:workflow-name m) (.withWorkflowName ^String (:workflow-name m))
       (seq states) (.withStatus ^java.util.List states)
       (:queue-name m) (.withQueueName ^String (:queue-name m))
-      (:executor-ids m) (.withExecutorIds ^java.util.List (vec (:executor-ids m)))
+      (:executor-ids m) (.withExecutorIds ^java.util.List (->coll (:executor-ids m)))
       (:start-time m) (.withStartTime (:start-time m))
       (:end-time m) (.withEndTime (:end-time m))
       (:limit m) (.withLimit (int (:limit m)))
@@ -43,7 +61,9 @@
       (some? (:sort-desc? m)) (.withSortDesc (:sort-desc? m))
       (some? (:load-input? m)) (.withLoadInput (:load-input? m))
       (some? (:load-output? m)) (.withLoadOutput (:load-output? m))
-      (:workflow-id-prefix m) (.withWorkflowIdPrefix ^String (:workflow-id-prefix m)))))
+      (:workflow-id-prefix m) (.withWorkflowIdPrefix ^String (:workflow-id-prefix m))
+      (seq application-names) (.withApplicationName ^java.util.List application-names)
+      (seq schedule-names) (.withScheduleName ^java.util.List schedule-names))))
 
 (defn- get-error-message
   [err]
@@ -53,7 +73,9 @@
       (str err))))
 
 (defn workflow-status->map
-  "Convert a WorkflowStatus record to a Clojure map."
+  "Convert a WorkflowStatus record to a Clojure map. :application-name is the
+  DBOS application that ran it; :schedule-name is nil unless a schedule
+  started it."
   [^WorkflowStatus ws]
   (when ws
     {:workflow-id (.workflowId ws)
@@ -71,6 +93,8 @@
      :deadline-epoch-ms (.deadlineEpochMs ws)
      :started-at-epoch-ms (.startedAtEpochMs ws)
      :priority (.priority ws)
+     :application-name (.applicationName ws)
+     :schedule-name (.scheduleName ws)
      :input (some-> (.input ws) vec)
      :output (.output ws)
      :error (get-error-message (.error ws))}))
@@ -88,7 +112,8 @@
      :completed-at (.completedAt si)
      :started-at-epoch-ms (.startedAtEpochMs si)
      :completed-at-epoch-ms (.completedAtEpochMs si)
-     :serialization (.serialization si)}))
+     :serialization (.serialization si)
+     :application-name (.applicationName si)}))
 
 (defprotocol WorkflowQueryable
   "Read-side of DBOS, satisfied by both a DBOS instance and a DBOSClient."
@@ -112,7 +137,8 @@
 (defn list-workflows
   "Query workflows from DBOS with optional filters, returning a vector of
   status maps. `queryable` is either a DBOS instance or a DBOSClient — the
-  same call works on both.
+  same call works on both. See `->list-workflows-input` for the filter keys;
+  each list-style filter takes one value or a collection.
 
    Example:
    (list-workflows client
@@ -138,7 +164,7 @@
 
   Each step map has :function-id, :function-name, :output, :error,
   :child-workflow-id, :started-at, :completed-at, :started-at-epoch-ms,
-  :completed-at-epoch-ms, and :serialization."
+  :completed-at-epoch-ms, :serialization, and :application-name."
   [queryable workflow-id]
   (mapv step-info->map (-list-workflow-steps queryable workflow-id)))
 

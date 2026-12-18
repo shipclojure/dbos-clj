@@ -34,7 +34,19 @@
   ;; Outside any step body: fine.
   (dbos/set-event! dbos :progress 1)
   (dbos/workflow-sleep dbos (Duration/ofMillis 50))
-  (dbos/start-workflow! dbos :wf/child {:workflow/id "child"} input))
+  (dbos/start-workflow! dbos :wf/child {:workflow/id "child"} input)
+  (dbos/enqueue-workflow! dbos :wf/child {:workflow/queue "q"} input))
+
+(defn ok-application-name-when-enqueuing [dbos input]
+  ;; enqueue-workflow! honours :workflow/application-name.
+  (dbos/enqueue-workflow! dbos :wf/child {:workflow/queue "q"
+                                          :workflow/application-name "other-app"}
+                          input))
+
+(defn ok-start-workflow-computed-opts [dbos opts input]
+  ;; Not a map literal — only knowable at runtime, must stay silent.
+  (dbos/start-workflow! dbos :wf/child opts input)
+  (dbos/start-workflow! dbos :wf/child "child-id" input))
 
 (defn ok-sequential-steps [dbos input]
   ;; Sibling steps are fine — only nesting is not.
@@ -126,6 +138,11 @@
   (run-step dbos "outer"
             (dbos/start-workflow! dbos :wf/child {:workflow/id "c"} input)))
 
+(defn bad-enqueue-workflow-in-step [dbos input]
+  ;; error: child workflow enqueued from a step
+  (do-step! dbos "outer"
+            (dbos/enqueue-workflow! dbos :wf/child {:workflow/queue "q"} input)))
+
 (defn bad-set-event-in-step [dbos]
   ;; error: event published from a step
   (do-step! dbos "outer"
@@ -140,3 +157,11 @@
   ;; error: get-event is for callers outside the workflow
   (run-step dbos "outer"
             (dbos/get-event dbos "wf-1" :progress)))
+
+;; -- :dbos-clj/ignored-application-name ---------------------------------------
+
+(defn bad-start-workflow-application-name [dbos input]
+  ;; warning: start-workflow! silently ignores :workflow/application-name
+  (dbos/start-workflow! dbos :wf/child {:workflow/id "c"
+                                        :workflow/application-name "other-app"}
+                        input))

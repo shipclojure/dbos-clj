@@ -6,6 +6,7 @@ Contents:
 - [Scheduled (cron) workflows](#scheduled-cron-workflows)
 - [Progress reporting with events](#progress-reporting-with-events)
 - [Web app + worker split](#web-app--worker-split)
+- [Enqueue by name / cross-app](#enqueue-by-name--cross-app)
 - [Integrant wiring](#integrant-wiring)
 
 ## Child workflows
@@ -123,6 +124,29 @@ A common architecture: a lightweight worker process registers and runs workflows
 ```
 
 Version pitfall: workflows only run on executors whose `app-version` matches the one recorded at dispatch. When enqueue side and worker are on different deploys, work can sit unclaimed — pin `{:workflow/app-version "x.y.z"}` or use `:latest`. Bump the executors' `:app-version` when workflow code changes so new executors don't pick up old-version workflows (see also DBOS patching for in-place upgrades).
+
+If the enqueuing process already runs a DBOS instance, skip the client and use `dbos/enqueue-workflow!` (same arguments, see below).
+
+## Enqueue by name / cross-app
+
+`dbos/enqueue-workflow!` enqueues on a queue by name — no reference to the fn, no local registration needed. Use it to hand work to another process or to another application sharing the system database. Inside a workflow body it is replay-safe like `start-workflow!` (recorded as a parent step; without `:workflow/id` the child id derives from the parent's), with the same body-only / `mapv` rules:
+
+```clojure
+(defn enqueue-parent [{:keys [queue]} dbos input]
+  (let [handle (dbos/enqueue-workflow! dbos :myapp/child
+                                       {:workflow/queue queue}   ; REQUIRED
+                                       input)]
+    {:child/workflow-id (.workflowId handle)
+     :child/result @handle}))
+
+;; another application's workflow on the shared system DB
+(dbos/enqueue-workflow! dbos :billing/charge
+                        {:workflow/queue "billing-queue"
+                         :workflow/application-name "billing"}
+                        {:order-id "o-42"})
+```
+
+A String target (`"process_payment"`) enqueues by name with no className — only for workflows of other-language SDKs; a Java executor on DBOS 1.1 can't run it. The input is written with *your* serializer, so the target must be able to read it.
 
 ## Integrant wiring
 

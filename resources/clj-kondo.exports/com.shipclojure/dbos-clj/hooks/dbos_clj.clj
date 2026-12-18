@@ -202,10 +202,32 @@
                    "inside `" outer "` — " reason ".")))
   {:node node})
 
+(defn- lint-ignored-application-name!
+  "`:workflow/application-name` is honoured only when enqueuing —
+  StartWorkflowOptions has no application name, so `start-workflow!` drops it
+  silently. Flags the key in a map literal passed as `id-or-opts` (the third
+  argument); any other node is only knowable at runtime and stays silent."
+  [{:keys [node]}]
+  (let [[_ _dbos _wf-key id-or-opts] (:children node)]
+    (when (and id-or-opts (api/map-node? id-or-opts))
+      (doseq [k (take-nth 2 (:children id-or-opts))
+              :when (and (api/keyword-node? k)
+                         (= :workflow/application-name (api/sexpr k)))]
+        (finding! k :dbos-clj/ignored-application-name
+                  (str ":workflow/application-name is ignored by `start-workflow!` "
+                       "— it only applies when enqueuing. Use `enqueue-workflow!` "
+                       "to target an application."))))))
+
 (defn start-workflow! [ctx]
+  (lint-ignored-application-name! ctx)
   (lint-body-only! ctx "start-workflow!"
                    (str "a step body is skipped on replay, so the child would "
                         "never be started again and parent linkage is lost")))
+
+(defn enqueue-workflow! [ctx]
+  (lint-body-only! ctx "enqueue-workflow!"
+                   (str "a step body is skipped on replay, so the child would "
+                        "never be enqueued again and parent linkage is lost")))
 
 (defn set-event! [ctx]
   (lint-body-only! ctx "set-event!"

@@ -9,7 +9,7 @@ description: Write durable, resumable workflows in Clojure using dbos-clj (com.s
 
 ```clojure
 ;; deps.edn
-com.shipclojure/dbos-clj {:mvn/version "0.5.0"}
+com.shipclojure/dbos-clj {:mvn/version "0.8.0"}   ; built on dbos-transact-java 1.1.1
 ```
 
 Namespaces: `dbos.core` (workflows, steps, lifecycle), `dbos.client` (out-of-process enqueue), `dbos.query` (read-side), `dbos.constants` (status strings, `.cljc`), `dbos.serializer` (transit serializer).
@@ -81,7 +81,7 @@ Rules (the clj-kondo config ships linters for most of these):
 3. **`run-step` results are serialized — keep them small.** Prefer `do-step!` when the result isn't needed.
 4. **Split independently-retriable work into separate steps.** A step retries as a whole: keep "call rate-limited API" and "write result to DB" as two steps.
 5. **Never nest a step inside another step.**
-6. **Never call `start-workflow!`, `set-event!`, `workflow-sleep`, or `get-event` inside a step body** — workflow-body only.
+6. **Never call `start-workflow!`, `enqueue-workflow!`, `set-event!`, `workflow-sleep`, or `get-event` inside a step body** — workflow-body only.
 7. **Sleep with `(dbos/workflow-sleep dbos duration)`**, never `Thread/sleep` — the wake-up time is persisted, so it survives restarts.
 8. Logging is deliberately *not* wrapped in steps (a wrapped log won't re-fire on replay).
 
@@ -113,8 +113,8 @@ Beware: unknown map keys are **silently dropped** (`:max-attemps` typo = no retr
 
 - The **workflow id is the idempotency key**: starting the same id twice replays the recorded run instead of re-executing. Omit it (`nil`/`{}`) and DBOS assigns a random UUID (no dedup).
 - Read the id inside the body with `(dbos/workflow-id)`, outside via `(.workflowId handle)`. It is NOT injected into `input`.
-- The options-map form takes `:workflow/id`, `:workflow/queue`, `:workflow/timeout`, `:workflow/deduplication-id`, `:workflow/priority`, `:workflow/delay`, `:workflow/app-version` (string or `:latest`), `:workflow/deadline`, `:workflow/queue-partition-key` — see [references/api-reference.md](references/api-reference.md).
-- To dispatch from a process that doesn't run an executor, use `dbos.client/enqueue-workflow!` (a queue is **required**) — see api-reference.md.
+- The options-map form takes `:workflow/id`, `:workflow/queue`, `:workflow/timeout` (`Duration`, `:none` or `:inherit`), `:workflow/deduplication-id`, `:workflow/priority`, `:workflow/delay`, `:workflow/app-version` (string or `:latest`), `:workflow/deadline`, `:workflow/queue-partition-key`, `:workflow/application-name` (enqueue only) — see [references/api-reference.md](references/api-reference.md).
+- To enqueue **by name** on a queue (workflow registered elsewhere, another app sharing the system DB), use `dbos/enqueue-workflow!` — replay-safe inside a workflow body, like `start-workflow!`. It also takes a `DBOSClient` (`dbos.client/enqueue-workflow!` is a thin delegate), for processes that don't run an executor. **A queue is required** — see api-reference.md and patterns.md.
 
 ## App version
 
@@ -131,6 +131,7 @@ Every workflow row records the `:app-version` that started it; workflows only ru
 | Publish progress/event (in body) | `(dbos/set-event! dbos :progress {:done 3})` |
 | Read event (outside) | `(dbos/get-event instance-or-client wf-id :progress)` |
 | Start child workflow (in body) | `dbos/start-workflow!` — body only, deterministic order (`mapv`, never `pmap`) |
+| Enqueue by name on a queue | `(dbos/enqueue-workflow! instance :myapp/wf {:workflow/queue "q"} input)` |
 | Status of a workflow | `(dbos.query/get-workflow-status instance-or-client wf-id)` |
 | Debug full execution tree | `(dbos.query/workflow-tree instance-or-client wf-id)` |
 | Cancel / resume | `(dbos/cancel-workflow! x id)` / `@(dbos/resume-workflow! x id)` |
@@ -138,5 +139,5 @@ Every workflow row records the `:app-version` that started it; workflows only ru
 ## Going deeper
 
 - **[references/api-reference.md](references/api-reference.md)** — read when configuring instances or building option maps: full config keys, queues (`Queue` builders, `:listen-queues`), start/enqueue options, `dbos.client`, `dbos.query`, `dbos.constants`.
-- **[references/patterns.md](references/patterns.md)** — read when implementing: child workflows and fan-out/scatter-gather, scheduled (cron) workflows, events/progress reporting, web-app + worker split via `DBOSClient`, Integrant wiring.
-- **[references/operations.md](references/operations.md)** — read for: serialization (transit handlers, custom serializers, the java-object box), testing workflows with redef seams, clj-kondo lint setup, logging with trove, storage schema and debugging.
+- **[references/patterns.md](references/patterns.md)** — read when implementing: child workflows and fan-out/scatter-gather, scheduled (cron) workflows, events/progress reporting, web-app + worker split via `DBOSClient`, enqueue by name / cross-app, Integrant wiring.
+- **[references/operations.md](references/operations.md)** — read for: serialization (transit handlers, custom serializers, the java-object box), testing workflows with redef seams, clj-kondo lint setup, logging with trove, storage schema and debugging, DBOS 1.1 operations (migrations, shared system DB / app names, recovery).

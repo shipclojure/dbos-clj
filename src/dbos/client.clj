@@ -2,6 +2,7 @@
   "Out-of-process workflow enqueuing via `DBOSClient`. Stateless — the consumer
   owns the client's lifecycle (`.close` on shutdown)."
   (:require
+   [clojure.string :as str]
    [dbos.core :as core]
    [dbos.serializer :as serializer])
   (:import
@@ -14,20 +15,40 @@
   "Build a DBOSClient wired with the transit serializer. Caller owns lifecycle
   (`.close` on shutdown).
 
-  - :datasource   any `javax.sql.DataSource` (e.g. a HikariCP pool), OR
+  - :datasource         any `javax.sql.DataSource` (e.g. a HikariCP pool), OR
   - :database-url + :db-user + :db-password
-  - :schema       optional DBOS schema for the system tables
-  - :serializer   optional DBOSSerializer (defaults to the transit serializer)"
+  - :schema             optional DBOS schema for the system tables
+  - :serializer         optional DBOSSerializer (defaults to the transit
+                        serializer)
+  - :application-name   optional String; scopes the client to that
+                        application's rows when several apps share one system
+                        database. Without it (nil or blank) the client sees
+                        every application's rows
+  - :use-listen-notify? optional boolean; use Postgres LISTEN/NOTIFY for
+                        result/event wakeups instead of polling. Defaults to
+                        false in DBOS 1.1
+
+  The connection is opened eagerly: DBOS reads the system schema version on
+  construction and throws when the database is unreachable."
   ^DBOSClient
-  [{:keys [datasource database-url db-user db-password schema serializer]}]
-  (let [^DBOSSerializer serializer (or serializer (serializer/transit-serializer))]
+  [{:keys [datasource database-url db-user db-password schema serializer
+           application-name use-listen-notify?]}]
+  ;; DBOS 1.1.1 has no builder or config object for DBOSClient, only
+  ;; constructors. Each of the shorter ones delegates to the full one with the
+  ;; defaults (listen false, application name null), so we always call the full
+  ;; constructor of the chosen source: 2 calls instead of one per combination.
+  (let [^DBOSSerializer serializer (or serializer (serializer/transit-serializer))
+        ^String schema schema
+        ;; blank names count as absent, like the other optional strings
+        ^String app-name (when-not (str/blank? application-name) application-name)
+        listen? (boolean use-listen-notify?)]
     (cond
       datasource
-      (DBOSClient. ^DataSource datasource ^String schema serializer)
+      (DBOSClient. ^DataSource datasource schema serializer listen? app-name)
 
       database-url
       (DBOSClient. ^String database-url ^String db-user ^String db-password
-                   ^String schema serializer)
+                   schema serializer listen? app-name)
 
       :else
       (throw (ex-info "create-client needs :datasource or :database-url"
@@ -35,21 +56,18 @@
 
 (defn enqueue-workflow!
   "Enqueue a workflow for async execution by a DBOS worker on the target queue
-  (fire-and-forget). No client-side registry — a typo'd `wf-key` surfaces as a
-  durable NOT_FOUND at the worker. Returns a deref-able WorkflowHandle.
+  (fire-and-forget), returning a deref-able WorkflowHandle. A thin delegate
+  to `dbos.core/enqueue-workflow!`, which accepts a DBOSClient as well as a
+  DBOS instance; see it for `wf-target`, `id-or-opts` and the options map. No
+  client-side registry — a typo'd `wf-target` surfaces as a durable NOT_FOUND
+  at the worker.
 
-  - `client`        a DBOSClient instance  (ex. created with `create-client`)
-  - `wf-key`        keyword the workflow is registered under
-  - `id-or-opts`    a workflow-id string, an options map (see
-                    `dbos.core/->workflow-opts`), or a pre-built
-                    DBOSClient$EnqueueOptions. A queue is REQUIRED for the
-                    string/map forms — set :workflow/queue (a name string or
-                    Queue instance); a pre-built options object encodes its own
-                    queue, so the check is skipped for it
+  - `client`        a DBOSClient instance (ex. created with `create-client`)
   - `workflow-data` the single serializable workflow argument
 
-  The workflow id is available inside the body via `(dbos.core/workflow-id)`
-  and on the returned handle — it is NOT injected into `workflow-data`.
+  A queue is REQUIRED for the string/map forms: without one it throws ex-info
+  with :error/type :dbos.client/missing-queue. A pre-built legacy
+  DBOSClient$EnqueueOptions is still accepted but deprecated in DBOS.
 
   (enqueue-workflow! client :my/wf
                      {:workflow/id \"wf-1\" :workflow/queue \"my-queue\"}
@@ -57,31 +75,8 @@
 
   Returns a deref-able `WorkflowHandle`: `@handle` blocks for the result."
   ^WorkflowHandle
-  [^DBOSClient client wf-key opts workflow-data]
-  (let [{:keys [wf-name class-name]} (core/workflow-identity wf-key)
-        opts (core/->workflow-opts opts)
-        built (::core/built opts)]
-    (if built
-      (core/add-derefable
-       (.enqueueWorkflow client
-                         (core/->enqueue-options built)
-                         (object-array [workflow-data])))
-      (let [{:keys [workflow-id queue]} opts]
-        (when-not queue
-          (throw (ex-info "enqueue-workflow! requires a queue - set :workflow/queue"
-                          {:error/type :dbos.client/missing-queue
-                           :workflow/key wf-key
-                           :workflow/id workflow-id})))
-
-        (core/add-derefable
-         (.enqueueWorkflow client
-                           (core/->enqueue-options
-                            (-> opts
-                                (assoc :workflow-name wf-name
-                                       :class-name class-name)
-                                (update :app-version
-                                        #(core/resolve-app-version client %))))
-                           (object-array [workflow-data])))))))
+  [^DBOSClient client wf-target id-or-opts workflow-data]
+  (core/enqueue-workflow! client wf-target id-or-opts workflow-data))
 
 (defn retrieve-workflow
   "Deref-able handle to an existing workflow by `workflow-id`, via the client."
