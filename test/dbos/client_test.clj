@@ -2,6 +2,7 @@
   (:require
    [clojure.test :refer [deftest is testing use-fixtures]]
    [dbos.client :as client]
+   [dbos.core :as core]
    [dbos.query :as query]
    [dbos.test-system :as test-system])
   (:import
@@ -48,4 +49,20 @@
       (testing (str source " with both :application-name and :use-listen-notify?")
         (is (= "app-b" (client-app-name (assoc base
                                                :application-name "app-b"
-                                               :use-listen-notify? true))))))))
+                                               :use-listen-notify? true))))
+        (is (= "app-c" (client-app-name (assoc base
+                                               :application-name "app-c"
+                                               :use-listen-notify? false)))))
+
+      (testing (str source " with a blank :application-name and :use-listen-notify?")
+        (is (nil? (client-app-name (assoc base
+                                          :application-name ""
+                                          :use-listen-notify? true))))))))
+
+(deftest ^:integration client-missing-queue-error-type-test
+  (testing "the client keeps :dbos.client/missing-queue, via both enqueue fns"
+    (with-open [^DBOSClient c (client/create-client (test-system/db-config))]
+      (doseq [enqueue! [client/enqueue-workflow! core/enqueue-workflow!]]
+        (is (= :dbos.client/missing-queue
+               (try (enqueue! c :my.ns/wf "wf-no-queue" {})
+                    (catch clojure.lang.ExceptionInfo e (:error/type (ex-data e))))))))))

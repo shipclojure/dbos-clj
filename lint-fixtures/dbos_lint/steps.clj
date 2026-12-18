@@ -37,6 +37,17 @@
   (dbos/start-workflow! dbos :wf/child {:workflow/id "child"} input)
   (dbos/enqueue-workflow! dbos :wf/child {:workflow/queue "q"} input))
 
+(defn ok-application-name-when-enqueuing [dbos input]
+  ;; enqueue-workflow! honours :workflow/application-name.
+  (dbos/enqueue-workflow! dbos :wf/child {:workflow/queue "q"
+                                          :workflow/application-name "other-app"}
+                          input))
+
+(defn ok-start-workflow-computed-opts [dbos opts input]
+  ;; Not a map literal — only knowable at runtime, must stay silent.
+  (dbos/start-workflow! dbos :wf/child opts input)
+  (dbos/start-workflow! dbos :wf/child "child-id" input))
+
 (defn ok-sequential-steps [dbos input]
   ;; Sibling steps are fine — only nesting is not.
   (let [a (run-step dbos "a" (:x input))]
@@ -146,3 +157,11 @@
   ;; error: get-event is for callers outside the workflow
   (run-step dbos "outer"
             (dbos/get-event dbos "wf-1" :progress)))
+
+;; -- :dbos-clj/ignored-application-name ---------------------------------------
+
+(defn bad-start-workflow-application-name [dbos input]
+  ;; warning: start-workflow! silently ignores :workflow/application-name
+  (dbos/start-workflow! dbos :wf/child {:workflow/id "c"
+                                        :workflow/application-name "other-app"}
+                        input))

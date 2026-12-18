@@ -1,11 +1,13 @@
 (ns dbos.core-test
   (:require
+   [clojure.string :as str]
    [clojure.test :refer [deftest is testing]]
    [dbos.client :as client]
    [dbos.core :as core]
    [taoensso.trove :as trove])
   (:import
-   (dev.dbos.transact DBOSClient$EnqueueOptions EnqueueOptions StartWorkflowOptions)
+   (dev.dbos.transact DBOS DBOSClient DBOSClient$EnqueueOptions EnqueueOptions
+                      StartWorkflowOptions)
    (dev.dbos.transact.config DBOSConfig)
    (dev.dbos.transact.workflow Queue QueueName StepOptions Timeout VersionInfo)
    (java.time Duration Instant)))
@@ -391,18 +393,31 @@
   (try (f) ::no-throw
        (catch clojure.lang.ExceptionInfo e (ex-data e))))
 
+(def ^:private missing-queue-stub
+  "Stands in for a DBOS/DBOSClient where only the error type for a missing
+  queue matters. Plain data via metadata extension, like `app-versioned-stub`."
+  (with-meta {} {`core/-missing-queue-type (fn [_] ::missing-queue)}))
+
+(defn- unlaunched-dbos
+  "A DBOS instance that never connects, so no live DB is needed."
+  []
+  (core/create {:config {:app-name "unit"
+                         :database-url "jdbc:postgresql://localhost:1/none"
+                         :db-user "u"
+                         :db-password "p"}
+                :workflows [{:workflow/key :unit/wf
+                             :workflow/fn (fn [_ _])}]}))
+
 (deftest resolve-enqueue-options-test
   (testing "a namespaced keyword targets its (workflowName, className) identity"
     (let [^EnqueueOptions opts (core/resolve-enqueue-options
-                                nil :my.ns/wf {:workflow/id "wf-1" :workflow/queue "q"}
-                                ::missing-queue)]
+                                nil :my.ns/wf {:workflow/id "wf-1" :workflow/queue "q"})]
       (is (= ["wf" "my.ns" "q" "wf-1"]
              [(.workflowName opts) (.className opts) (.queueName opts) (.workflowId opts)]))))
 
   (testing "a String target is a name-only workflow (no className)"
     (let [^EnqueueOptions opts (core/resolve-enqueue-options
-                                nil "py_workflow" {:workflow/queue (QueueName. "q")}
-                                ::missing-queue)]
+                                nil "py_workflow" {:workflow/queue (QueueName. "q")})]
       (is (= ["py_workflow" nil "q"]
              [(.workflowName opts) (.className opts) (.queueName opts)]))))
 
@@ -410,58 +425,85 @@
     (doseq [target [nil :bare "" "  " 'my.ns/wf 42]]
       (is (= :dbos.core/invalid-workflow-target
              (:error/type (thrown-data #(core/resolve-enqueue-options
-                                         nil target {:workflow/queue "q"} ::missing-queue))))
+                                         nil target {:workflow/queue "q"}))))
           (pr-str target))))
 
-  (testing "a missing queue throws with the caller's error type"
+  (testing "a missing queue throws with the error type the target reports"
     (is (= {:error/type ::missing-queue :workflow/key :my.ns/wf :workflow/id "wf-1"}
-           (thrown-data #(core/resolve-enqueue-options nil :my.ns/wf "wf-1" ::missing-queue))))
+           (thrown-data #(core/resolve-enqueue-options missing-queue-stub :my.ns/wf "wf-1"))))
     (is (= ::missing-queue
            (:error/type (thrown-data #(core/resolve-enqueue-options
-                                       nil :my.ns/wf {:workflow/id "wf-1"} ::missing-queue))))))
+                                       missing-queue-stub :my.ns/wf {:workflow/id "wf-1"}))))))
 
   (testing ":workflow/app-version :latest is resolved against dbos-or-client"
     (let [stub (with-meta {} {`core/-get-latest-app-version
                               (fn [_] (VersionInfo. "v9" "name" nil nil nil))})
           ^EnqueueOptions opts (core/resolve-enqueue-options
-                                stub :my.ns/wf {:workflow/queue "q" :workflow/app-version :latest}
-                                ::missing-queue)]
+                                stub :my.ns/wf {:workflow/queue "q" :workflow/app-version :latest})]
       (is (= "v9" (.appVersion opts)))))
 
   (testing "pre-built EnqueueOptions / legacy options are returned verbatim"
     (doseq [built [(EnqueueOptions. "wf" "my.ns" (QueueName. "q"))
                    (DBOSClient$EnqueueOptions. "wf" "my.ns" "q")]]
-      (is (identical? built (core/resolve-enqueue-options nil :my.ns/wf built ::missing-queue)))))
+      (is (identical? built (core/resolve-enqueue-options nil :my.ns/wf built)))))
 
   (testing "a pre-built StartWorkflowOptions is rejected"
     (is (= :dbos.core/invalid-options
            (:error/type (thrown-data #(core/resolve-enqueue-options
-                                       nil :my.ns/wf (StartWorkflowOptions.) ::missing-queue)))))))
+                                       nil :my.ns/wf (StartWorkflowOptions.))))))))
 
 (deftest enqueue-workflow!-guards-test
-  ;; Every guard throws before DBOS is touched, so no instance is needed.
-  (testing "a missing queue throws :dbos.core/missing-queue"
-    (is (= :dbos.core/missing-queue
-           (:error/type (thrown-data #(core/enqueue-workflow! nil :my.ns/wf "wf-1" {}))))))
+  ;; Every guard throws before DBOS talks to the database, so an unlaunched
+  ;; instance is enough.
+  (let [dbos (unlaunched-dbos)]
+    (testing "a missing queue throws :dbos.core/missing-queue"
+      (is (= :dbos.core/missing-queue
+             (:error/type (thrown-data #(core/enqueue-workflow! dbos :my.ns/wf "wf-1" {}))))))
 
-  (testing "an invalid target throws"
-    (is (= :dbos.core/invalid-workflow-target
-           (:error/type (thrown-data #(core/enqueue-workflow! nil :bare {:workflow/queue "q"} {}))))))
+    (testing "an invalid target throws"
+      (is (= :dbos.core/invalid-workflow-target
+             (:error/type (thrown-data #(core/enqueue-workflow! dbos :bare {:workflow/queue "q"} {}))))))
 
-  (testing "StartWorkflowOptions and legacy DBOSClient$EnqueueOptions are rejected"
-    (doseq [built [(StartWorkflowOptions.) (DBOSClient$EnqueueOptions. "wf" "my.ns" "q")]]
-      (is (= :dbos.core/invalid-options
-             (:error/type (thrown-data #(core/enqueue-workflow! nil :my.ns/wf built {}))))
-          (str (class built))))))
+    (testing "StartWorkflowOptions and legacy DBOSClient$EnqueueOptions are rejected"
+      (doseq [built [(StartWorkflowOptions.) (DBOSClient$EnqueueOptions. "wf" "my.ns" "q")]]
+        (is (= :dbos.core/invalid-options
+               (:error/type (thrown-data #(core/enqueue-workflow! dbos :my.ns/wf built {}))))
+            (str (class built)))))))
+
+(deftest enqueue-protocol-extended-onto-both-handles-test
+  (testing "WorkflowEnqueuer is extended onto both DBOS and DBOSClient"
+    (is (extends? core/WorkflowEnqueuer DBOS))
+    (is (extends? core/WorkflowEnqueuer DBOSClient)))
+
+  (testing "a DBOS reports :dbos.core/missing-queue (the client's is covered in dbos.client-test)"
+    (is (= :dbos.core/missing-queue (core/-missing-queue-type (unlaunched-dbos))))))
 
 (deftest client-enqueue-workflow!-guards-test
-  (testing "a missing queue keeps the client's :dbos.client/missing-queue"
-    (is (= :dbos.client/missing-queue
-           (:error/type (thrown-data #(client/enqueue-workflow! nil :my.ns/wf "wf-1" {}))))))
-
   (testing "a StartWorkflowOptions can't be enqueued via the client"
     (let [data (thrown-data #(client/enqueue-workflow! nil :my.ns/wf (StartWorkflowOptions.) {}))]
       (is (= :dbos.core/invalid-options (:error/type data))))))
+
+(deftest legacy-enqueue-options-warning-test
+  (let [warn! #'core/warn-legacy-enqueue-options!
+        warned? #'core/legacy-enqueue-options-warned?
+        logs (atom [])
+        was @@warned?]
+    (try
+      (reset! @warned? false)
+      (binding [trove/*log-fn* (fn [_ns _coords level id payload_]
+                                 (swap! logs conj {:level level :id id
+                                                   :msg (:msg (force payload_))}))]
+        (warn!)
+        (warn!))
+      (testing "the deprecation warning is logged once, not per call"
+        (is (= 1 (count @logs))))
+      (testing "it is a WARN naming DBOSClient$EnqueueOptions, pointing at the replacement"
+        (let [{:keys [level msg]} (first @logs)]
+          (is (= :warn level))
+          (is (str/includes? msg "DBOSClient$EnqueueOptions"))
+          (is (str/includes? msg "dev.dbos.transact.EnqueueOptions"))))
+      (finally
+        (reset! @warned? was)))))
 
 (deftest create-client-missing-source-test
   ;; Throws before any connection is attempted, so no live DB is needed.

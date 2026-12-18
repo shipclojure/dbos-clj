@@ -9,7 +9,7 @@
    [dbos.test-system :as test-system :refer [*client* *instance*]])
   (:import
    (dev.dbos.transact DBOS DBOSClient)
-   (dev.dbos.transact.workflow ListWorkflowsInput)))
+   (dev.dbos.transact.workflow ListWorkflowsInput WorkflowState)))
 
 ;; The live-DBOS tests below need the example system; the pure ones above it
 ;; don't, but a :once fixture is cheap enough to share.
@@ -38,21 +38,49 @@
     (is (thrown? IllegalArgumentException
                  (query/->list-workflows-input {:status "NOT_A_STATE"}))))
 
-  (testing "application and schedule names: collections plus single values"
+  (testing "application and schedule names take a collection"
     (let [^ListWorkflowsInput input (query/->list-workflows-input
                                      {:application-names ["app-a" "app-b"]
-                                      :application-name "app-c"
-                                      :schedule-names ["nightly"]
-                                      :schedule-name "hourly"})]
-      (is (= ["app-a" "app-b" "app-c"] (.applicationName input)))
-      (is (= ["nightly" "hourly"] (.scheduleName input)))))
+                                      :schedule-names #{"nightly"}})]
+      (is (= ["app-a" "app-b"] (.applicationName input)))
+      (is (= ["nightly"] (.scheduleName input)))))
 
-  (testing "a single application/schedule name alone is a one-element filter"
+  (testing "application and schedule names take a single string as a one-element filter"
+    (let [^ListWorkflowsInput input (query/->list-workflows-input
+                                     {:application-names "app-a"
+                                      :schedule-names "nightly"})]
+      (is (= ["app-a"] (.applicationName input)))
+      (is (= ["nightly"] (.scheduleName input)))))
+
+  (testing "the singular :application-name / :schedule-name keys are not filters"
     (let [^ListWorkflowsInput input (query/->list-workflows-input
                                      {:application-name "app-a"
                                       :schedule-name "nightly"})]
-      (is (= ["app-a"] (.applicationName input)))
-      (is (= ["nightly"] (.scheduleName input)))))
+      (is (nil? (.applicationName input)))
+      (is (nil? (.scheduleName input)))))
+
+  (testing ":statuses takes a collection or a single string"
+    (is (= [WorkflowState/PENDING WorkflowState/ERROR]
+           (.status ^ListWorkflowsInput
+            (query/->list-workflows-input {:statuses ["PENDING" "ERROR"]}))))
+    (is (= [WorkflowState/SUCCESS]
+           (.status ^ListWorkflowsInput
+            (query/->list-workflows-input {:statuses "SUCCESS"})))))
+
+  (testing "the deprecated :status alias still works and merges into :statuses"
+    (is (= [WorkflowState/SUCCESS]
+           (.status ^ListWorkflowsInput
+            (query/->list-workflows-input {:status "SUCCESS"}))))
+    (is (= [WorkflowState/PENDING WorkflowState/SUCCESS]
+           (.status ^ListWorkflowsInput
+            (query/->list-workflows-input {:statuses ["PENDING"]
+                                           :status "SUCCESS"})))))
+
+  (testing ":workflow-ids and :executor-ids take a single string too"
+    (let [^ListWorkflowsInput input (query/->list-workflows-input
+                                     {:workflow-ids "wf-1" :executor-ids "exec-1"})]
+      (is (= ["wf-1"] (.workflowIds input)))
+      (is (= ["exec-1"] (.executorIds input)))))
 
   (testing "application/schedule filters stay unset when absent"
     (let [input (query/->list-workflows-input {})]
@@ -85,14 +113,14 @@
              (:application-name (query/get-workflow-status *instance* wf-id))))
       (is (nil? (:schedule-name (query/get-workflow-status *instance* wf-id)))))
 
-    (testing ":application-name / :application-names filter, via instance and client"
+    (testing ":application-names filter (string or collection), via instance and client"
       (doseq [queryable [*instance* *client*]]
-        (is (= [wf-id] (list-ids queryable {:application-name example-app-name})))
+        (is (= [wf-id] (list-ids queryable {:application-names example-app-name})))
         (is (= [wf-id] (list-ids queryable {:application-names ["other" example-app-name]})))
         (is (= [] (list-ids queryable {:application-names ["other"]})))))
 
-    (testing ":schedule-name excludes a workflow no schedule started"
-      (is (= [] (list-ids *instance* {:schedule-name "nightly"}))))))
+    (testing ":schedule-names excludes a workflow no schedule started"
+      (is (= [] (list-ids *instance* {:schedule-names "nightly"}))))))
 
 ;; -- whole-shape assertions --------------------------------------------------
 ;;

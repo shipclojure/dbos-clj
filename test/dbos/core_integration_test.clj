@@ -138,6 +138,21 @@
         (is (= "legacy" (:message @handle)))
         (is (= wf-id (.workflowId handle)))))))
 
+(deftest ^:integration core-enqueue-workflow-accepts-client-test
+  (testing "dbos.core/enqueue-workflow! takes a DBOSClient, same as the instance"
+    (let [wf-id (str "test-core-enqueue-client-" (random-uuid))
+          handle (core/enqueue-workflow! *client* :dbos.example/dummy
+                                         {:workflow/id wf-id
+                                          :workflow/queue example-queue-name}
+                                         {:message "core-client"})]
+      (is (= "core-client" (:message @handle)))
+      (is (= wf-id (.workflowId handle)))))
+
+  (testing "a missing queue on an instance keeps :dbos.core/missing-queue"
+    (is (= :dbos.core/missing-queue
+           (try (core/enqueue-workflow! *instance* :dbos.example/dummy "wf-no-queue" {})
+                (catch clojure.lang.ExceptionInfo e (:error/type (ex-data e))))))))
+
 (deftest ^:integration core-enqueue-workflow-test
   (testing "enqueues a workflow by keyword on the instance and completes"
     (let [wf-id (str "test-core-enqueue-" (random-uuid))

@@ -114,7 +114,7 @@ Beware: unknown map keys are **silently dropped** (`:max-attemps` typo = no retr
 - The **workflow id is the idempotency key**: starting the same id twice replays the recorded run instead of re-executing. Omit it (`nil`/`{}`) and DBOS assigns a random UUID (no dedup).
 - Read the id inside the body with `(dbos/workflow-id)`, outside via `(.workflowId handle)`. It is NOT injected into `input`.
 - The options-map form takes `:workflow/id`, `:workflow/queue`, `:workflow/timeout` (`Duration`, `:none` or `:inherit`), `:workflow/deduplication-id`, `:workflow/priority`, `:workflow/delay`, `:workflow/app-version` (string or `:latest`), `:workflow/deadline`, `:workflow/queue-partition-key`, `:workflow/application-name` (enqueue only) — see [references/api-reference.md](references/api-reference.md).
-- To enqueue **by name** on a queue (workflow registered elsewhere, another app sharing the system DB), use `dbos/enqueue-workflow!` — replay-safe inside a workflow body, like `start-workflow!`. From a process that doesn't run an executor, use `dbos.client/enqueue-workflow!`. Both **require a queue** — see api-reference.md and patterns.md.
+- To enqueue **by name** on a queue (workflow registered elsewhere, another app sharing the system DB), use `dbos/enqueue-workflow!` — replay-safe inside a workflow body, like `start-workflow!`. It also takes a `DBOSClient` (`dbos.client/enqueue-workflow!` is a thin delegate), for processes that don't run an executor. **A queue is required** — see api-reference.md and patterns.md.
 
 ## App version
 

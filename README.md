@@ -189,7 +189,7 @@ A queue routes work to a pool of workers. Build one with the `Queue` builders (s
 
 ## Workflow dispatch
 
-There are two ways to kick off a workflow: `start-workflow!` runs a workflow registered on *this* instance, and `enqueue-workflow!` drops it on a queue **by name** for whichever executor listens there to pick up. `enqueue-workflow!` exists on a DBOS instance (`dbos.core`, see [Enqueuing by name](#enqueuing-by-name)) and on a `DBOSClient` (`dbos.client`, see [DBOS Client](#dbos-client)).
+There are two ways to kick off a workflow: `start-workflow!` runs a workflow registered on *this* instance, and `enqueue-workflow!` drops it on a queue **by name** for whichever executor listens there to pick up. `dbos.core/enqueue-workflow!` takes either a DBOS instance or a `DBOSClient` (see [Enqueuing by name](#enqueuing-by-name) and [DBOS Client](#dbos-client)); `dbos.client/enqueue-workflow!` is the same function for client code that prefers the client namespace.
 
 All of them take the workflow **id-or-opts** as their third argument, and you can pass it three different ways:
 
@@ -224,7 +224,7 @@ All of them take the workflow **id-or-opts** as their third argument, and you ca
                       {:user-id "john-123"})
 ```
 
-The map also takes `:workflow/deadline` (an `Instant`) and, for enqueuing only, `:workflow/application-name` - the DBOS application the workflow belongs to when several apps share one system database (`start-workflow!` ignores it). The pre-built form must match the call: `start-workflow!` takes a `StartWorkflowOptions`, `enqueue-workflow!` a `dev.dbos.transact.EnqueueOptions` (the client also still accepts a legacy `DBOSClient$EnqueueOptions`, deprecated in DBOS). Mixing them up throws `ex-info` with `:error/type :dbos.core/invalid-options`.
+The map also takes `:workflow/deadline` (an `Instant`) and, for enqueuing only, `:workflow/application-name` - the DBOS application the workflow belongs to when several apps share one system database (`start-workflow!` ignores it - the exported clj-kondo config flags it, see [Linting](#linting-steps-with-clj-kondo)). The pre-built form must match the call: `start-workflow!` takes a `StartWorkflowOptions`, `enqueue-workflow!` a `dev.dbos.transact.EnqueueOptions` (a `DBOSClient` also still accepts a legacy `DBOSClient$EnqueueOptions`, deprecated in DBOS and logged once as a warning; a DBOS instance rejects it). Mixing them up throws `ex-info` with `:error/type :dbos.core/invalid-options`.
 
 The **workflow instance id** is your idempotency key: start the same id twice and DBOS replays the recorded run instead of executing it again. You can access the instance id with `(dbos/workflow-id)` from inside the workflow body, or outside from the resulting handle with `(.workflowId handle)`.
 
@@ -233,19 +233,17 @@ Omit the id entirely - pass `nil`, or a map without `:workflow/id` - and DBOS as
 Enqueuing looks the same, but **requires a queue** (that's how a worker finds the work - there is no default queue). Leave it out and you get an `ex-info` with `:error/type :dbos.core/missing-queue` (`:dbos.client/missing-queue` from the client):
 
 ```clojure
-(require '[dbos.client :as client])
-
 ;; from a process running a DBOS instance
 (dbos/enqueue-workflow! dbos-instance :workflow/sync-db-with-remote
                         {:workflow/id "sync-user-john-to-remote"
                          :workflow/queue "my-queue"}      ; required
                         {:user-id "john-123"})
 
-;; or from a process that only holds a DBOSClient
-(client/enqueue-workflow! a-client :workflow/sync-db-with-remote
-                          {:workflow/id "sync-user-john-to-remote"
-                           :workflow/queue "my-queue"}    ; required
-                          {:user-id "john-123"})
+;; or from a process that only holds a DBOSClient - same function, same options
+(dbos/enqueue-workflow! a-client :workflow/sync-db-with-remote
+                        {:workflow/id "sync-user-john-to-remote"
+                         :workflow/queue "my-queue"}    ; required
+                        {:user-id "john-123"})
 ```
 
 ### Timeouts
@@ -294,9 +292,9 @@ Inside a workflow body you can fan out to **child workflows** with `start-workfl
 
 ### Enqueuing by name
 
-`dbos/enqueue-workflow!` enqueues a workflow on a queue by its name - it needs no reference to the workflow fn, and the workflow does **not** have to be registered on this instance. That makes it the tool for targeting a workflow owned by another process or by another application sharing the system database.
+`dbos/enqueue-workflow!` enqueues a workflow on a queue by its name - it needs no reference to the workflow fn, and the workflow does **not** have to be registered on this instance. That makes it the tool for targeting a workflow owned by another process or by another application sharing the system database. It takes a DBOS instance or a `DBOSClient` as its first argument, so executors and client-only processes enqueue the same way.
 
-Called from inside a workflow body it behaves like `start-workflow!`: the enqueue is recorded as a step of the parent and, without an explicit `:workflow/id`, the child gets an id derived from the parent's (DBOS currently uses `<parent-id>-<step>`), so replaying the parent returns the recorded child instead of enqueuing it twice. The same body-only, deterministic-order rules as [Child workflows](#child-workflows) apply:
+Called from inside a workflow body (with a DBOS instance) it behaves like `start-workflow!`: the enqueue is recorded as a step of the parent and, without an explicit `:workflow/id`, the child gets an id derived from the parent's (DBOS currently uses `<parent-id>-<step>`), so replaying the parent returns the recorded child instead of enqueuing it twice. The same body-only, deterministic-order rules as [Child workflows](#child-workflows) apply:
 
 ```clojure
 (defn enqueue-parent [{:keys [queue]} dbos input]
@@ -503,6 +501,7 @@ What it catches:
 | `:dbos-clj/empty-step-body`     | warning | A step with no body: recorded as having run, but does nothing.                                                                                       |
 | `:dbos-clj/nested-step`         | error   | A step inside another step's body.                                                                                                                   |
 | `:dbos-clj/step-body-violation` | error   | `start-workflow!`, `enqueue-workflow!`, `set-event!`, `workflow-sleep` or `get-event` called from inside a step body.                                |
+| `:dbos-clj/ignored-application-name` | warning | `:workflow/application-name` in an options map literal passed to `start-workflow!`, which silently ignores it. Only `enqueue-workflow!` honours it. |
 
 The one worth the install on its own is the unknown-option check. `->step-options` destructures the map, so a typo is not an error - it is silently dropped, and your step quietly stops retrying:
 
@@ -678,7 +677,9 @@ If you run a DBOS executor outside your main app process but you still want to d
     :application-name "my-app"              ; optional, scope to one app's rows
     :use-listen-notify? false}))            ; optional, LISTEN/NOTIFY wakeups (default false)
 
-;; enqueue - the worker listening on :workflow/queue picks it up
+;; enqueue - the worker listening on :workflow/queue picks it up.
+;; `client/enqueue-workflow!` is a thin delegate to `dbos.core/enqueue-workflow!`,
+;; which takes a DBOSClient as well as a DBOS instance.
 (client/enqueue-workflow! a-client :workflow/sync-db-with-remote
                           {:workflow/id "sync-user-john" :workflow/queue "my-queue"}
                           {:user-id "john-123"})
@@ -694,7 +695,7 @@ Things to know:
 - **A queue is required** when enqueuing (see [Workflow dispatch](#workflow-dispatch)).
 - There's **no client-side registry**: the `(workflowName, className)` pair is derived from the workflow keyword, so a typo'd keyword doesn't fail here - it surfaces as a durable `NOT_FOUND` when the worker tries to run it. Like `dbos/enqueue-workflow!`, the client also accepts a String workflow name for name-only (non-Java) targets - see [Enqueuing by name](#enqueuing-by-name).
 - `:application-name` scopes the client to one application's rows when several apps share a system database; without it the client sees every application's rows. Blank counts as absent.
-- `:use-listen-notify?` makes the client wait for results/events via Postgres LISTEN/NOTIFY instead of polling. It defaults to `false`. With no flag given, `:database-url` plus `:application-name` passes `false` explicitly (no DBOS constructor takes an application name without it) and every other combination relies on the DBOS constructor default, also `false`, so behaviour is identical.
+- `:use-listen-notify?` makes the client wait for results/events via Postgres LISTEN/NOTIFY instead of polling. It defaults to `false`.
 - The connection is opened **eagerly**: `create-client` reads the system schema version and throws if the database is unreachable or its DBOS schema is too old, rather than failing later with "relation does not exist".
 - The client can also do read-side work: `retrieve-workflow` gets a derefable handle to an already-enqueued workflow by id, and the querying/event fns below accept a client too.
 
@@ -725,16 +726,18 @@ The read-side lives in `dbos.query` and works the same on a DBOS instance or a `
                        :sort-desc? true})
 
 ;; filter by DBOS application or by the schedule that started a workflow -
-;; each takes a collection or a single value
+;; each takes a collection or a single string
 (query/list-workflows dbos-instance
-                      {:application-names ["my-app" "billing"]   ; or :application-name "my-app"
-                       :schedule-name "nightly-cleanup"})         ; or :schedule-names [...]
+                      {:application-names ["my-app" "billing"]   ; or "my-app"
+                       :schedule-names "nightly-cleanup"})        ; or ["nightly-cleanup" ...]
 
 ;; the recorded steps of one workflow, in execution order
 (query/list-workflow-steps dbos-instance "sync-user-john")
 ;; => [{:function-id 0 :function-name "fetch from db" :output {...}
 ;;      :serialization "transit_json_verbose" :application-name "my-app" ...} ...]
 ```
+
+Every list-style filter (`:workflow-ids`, `:statuses`, `:executor-ids`, `:application-names`, `:schedule-names`) takes one value or a collection. The single-value `:status` key still works but is deprecated: it merges into `:statuses`.
 
 Status maps carry `:application-name` (the DBOS application that ran the workflow) and `:schedule-name` (nil unless a schedule started it; `apply-schedules!` names each schedule after its workflow keyword's name); step maps carry `:application-name` and `:serialization` (the format the step's checkpoint was written in - nil for a step that only starts a child). Version maps from `list-app-versions` / `get-latest-app-version` carry `:application-name` too.
 
@@ -866,7 +869,7 @@ The bridge is off by default, so nothing is injected into your backend's own con
 - **Recovery re-enqueues.** A `PENDING` workflow whose executor is gone goes back to `ENQUEUED` (on DBOS's internal queue if it had none) and any executor may pick it up. Executors managed by Conductor don't self-recover at launch.
 - Workflows with **no app version** are dequeued only by executors running the latest version.
 - **Validation.** A negative `:workflow/priority` is now rejected, and registering a queue with only half a rate limit throws.
-- **Several apps can share one system database**, told apart by their application name. Registering a queue, schedule or version owned by another application throws `DBOSApplicationNameConflictException`. Rows written before 1.1 have a NULL application and are visible to every application. Filter with `:application-name(s)` in [`list-workflows`](#querying-workflows); target another app with `:workflow/application-name` when [enqueuing](#enqueuing-by-name).
+- **Several apps can share one system database**, told apart by their application name. Registering a queue, schedule or version owned by another application throws `DBOSApplicationNameConflictException`. Rows written before 1.1 have a NULL application and are visible to every application. Filter with `:application-names` in [`list-workflows`](#querying-workflows); target another app with `:workflow/application-name` when [enqueuing](#enqueuing-by-name).
 - **Step checkpoints record their serialization format**: `:serialization` on step maps is now e.g. `"transit_json_verbose"` instead of nil (steps that only start a child stay nil) - [DBOS #484](https://github.com/dbos-inc/dbos-transact-java/pull/484).
 - **Scheduled workflows always use the application's serializer** - Conductor triggers/backfills used to ignore the configured one ([DBOS #523](https://github.com/dbos-inc/dbos-transact-java/issues/523), [#525](https://github.com/dbos-inc/dbos-transact-java/pull/525)).
 - **Conductor export/import keeps transit payloads byte-for-byte** (DBOS 1.1.1, [#582](https://github.com/dbos-inc/dbos-transact-java/pull/582)).

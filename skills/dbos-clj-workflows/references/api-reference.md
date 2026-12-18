@@ -90,9 +90,9 @@ Returns a deref-able `WorkflowHandle`: `@handle` blocks for the (deserialized) r
 
 Throws `Workflow not registered` ex-info if `wf-key` was never registered on this instance. A pre-built `EnqueueOptions` / `DBOSClient$EnqueueOptions` throws ex-info `:error/type :dbos.core/invalid-options`.
 
-## enqueue-workflow! (instance)
+## enqueue-workflow! (instance or client)
 
-`(dbos/enqueue-workflow! instance wf-target id-or-opts input)` — enqueue **by name** on a queue. Needs no reference to the workflow fn; the workflow need not be registered on this instance (another process, another app sharing the system DB, another DBOS SDK).
+`(dbos/enqueue-workflow! instance-or-client wf-target id-or-opts input)` — enqueue **by name** on a queue. Takes a DBOS instance or a `DBOSClient` (`dbos.client/enqueue-workflow!` is a thin delegate to it). Needs no reference to the workflow fn; the workflow need not be registered on this instance (another process, another app sharing the system DB, another DBOS SDK).
 
 ```clojure
 (dbos/enqueue-workflow! instance :myapp/sync-user
@@ -102,8 +102,8 @@ Throws `Workflow not registered` ex-info if `wf-key` was never registered on thi
 ```
 
 - `wf-target`: the namespaced workflow keyword, or a non-blank **String** name with no className — only for non-Java SDK targets (a Java executor on DBOS 1.1 can't run class-less workflows). Anything else → ex-info `:dbos.core/invalid-workflow-target`.
-- `id-or-opts`: id string, options map (same keys as above), or a pre-built `dev.dbos.transact.EnqueueOptions` (verbatim). No queue → ex-info `:dbos.core/missing-queue`. `StartWorkflowOptions` or legacy `DBOSClient$EnqueueOptions` → ex-info `:dbos.core/invalid-options`.
-- **Inside a workflow body** it behaves like `start-workflow!`: recorded as a parent step, child id (absent `:workflow/id`) derived from the parent's (DBOS currently uses `<parent-id>-<step>`), so replay returns the recorded child. Same rules: body only, never in a step; deterministic order (`mapv`).
+- `id-or-opts`: id string, options map (same keys as above), or a pre-built `dev.dbos.transact.EnqueueOptions` (verbatim). No queue → ex-info `:dbos.core/missing-queue` (`:dbos.client/missing-queue` for a `DBOSClient`). `StartWorkflowOptions` → ex-info `:dbos.core/invalid-options`, and so is a legacy `DBOSClient$EnqueueOptions` on a DBOS instance (a `DBOSClient` still accepts it, deprecated in DBOS, logging one warning per JVM).
+- **Inside a workflow body** (DBOS instance) it behaves like `start-workflow!`: recorded as a parent step, child id (absent `:workflow/id`) derived from the parent's (DBOS currently uses `<parent-id>-<step>`), so replay returns the recorded child. Same rules: body only, never in a step; deterministic order (`mapv`).
 
 `(dbos/->enqueue-options m)` builds the `EnqueueOptions` from builder keys (`:workflow-name`, `:class-name`, `:queue` (required, throws without), `:workflow-id`, `:timeout`, ..., `:application-name`); rarely needed directly.
 
@@ -135,7 +135,7 @@ Throws `Workflow not registered` ex-info if `wf-key` was never registered on thi
 
 Things to know:
 
-- **A queue is required** when enqueuing (map/string forms throw `:dbos.client/missing-queue` without `:workflow/queue`); a pre-built `EnqueueOptions` encodes its own queue. A legacy `DBOSClient$EnqueueOptions` is still accepted but deprecated in DBOS; a `StartWorkflowOptions` throws `:dbos.core/invalid-options`.
+- **A queue is required** when enqueuing (map/string forms throw `:dbos.client/missing-queue` without `:workflow/queue`); a pre-built `EnqueueOptions` encodes its own queue. A legacy `DBOSClient$EnqueueOptions` is still accepted but deprecated in DBOS (one warning per JVM); a `StartWorkflowOptions` throws `:dbos.core/invalid-options`.
 - **No client-side registry**: `(workflowName, className)` derive from the keyword, so a typo'd `wf-key` doesn't fail at enqueue — it surfaces as a durable `NOT_FOUND` on the worker. A String target enqueues by name only (non-Java SDK targets), as with `dbos/enqueue-workflow!`.
 - `create-client` connects eagerly and checks the system DB schema version — throws if unreachable/unmigrated.
 - Same database, same schema, same serializer as the executor — or inputs won't deserialize.
@@ -158,14 +158,15 @@ Things to know:
 
 ;; filtered list -> vector of status maps
 (query/list-workflows x
-  {:workflow-name "sync-user"          ; also :workflow-ids, :status (single),
-   :statuses [const/status-pending     ; :queue-name, :executor-ids,
+  {:workflow-name "sync-user"          ; also :workflow-ids, :queue-name,
+   :statuses [const/status-pending     ; :executor-ids,
               const/status-enqueued]   ; :start-time/:end-time (OffsetDateTime),
    :workflow-id-prefix "sync-"         ; :offset, :load-input?, :load-output?
-   :application-names ["my-app"]       ; or :application-name "my-app"
-   :schedule-names ["nightly-cleanup"] ; or :schedule-name (= workflow keyword's name)
+   :application-names ["my-app"]       ; list-style filters take one string
+   :schedule-names ["nightly-cleanup"] ; or a collection (= workflow keyword's name)
    :limit 50
    :sort-desc? true})
+;; :status (single string) is a deprecated alias of :statuses.
 
 ;; recorded steps in execution order
 (query/list-workflow-steps x "sync-user-john")

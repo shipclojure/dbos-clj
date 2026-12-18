@@ -38,6 +38,10 @@
   ;; get-event called from inside a step body instead of the workflow body.
   :dbos-clj/step-body-violation {:level :error}
 
+  ;; :workflow/application-name in the options map passed to start-workflow!.
+  ;; Only enqueue-workflow! honours it; start-workflow! drops it silently.
+  :dbos-clj/ignored-application-name {:level :warning}
+
   ;; `:ret` only, deliberately.
   ;;
   ;; An `:args` entry on a `dbos.core` var trips an "Insufficient input." false

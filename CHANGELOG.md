@@ -11,7 +11,7 @@ Moves to dbos-transact-java 1.1.1 ([1.1.0 release notes](https://github.com/dbos
 
 ### Added
 
-- `dbos.core/enqueue-workflow!` — enqueue a workflow by name on a queue from a DBOS instance, with no reference to its fn and no need for it to be registered locally (another process, another application sharing the system database, or another DBOS SDK). Called from a workflow body, the enqueue is recorded as a parent step and the child id is derived from the parent's, so replay doesn't enqueue it twice. Missing queue throws `:dbos.core/missing-queue`. See "Enqueuing by name" in the README.
+- `dbos.core/enqueue-workflow!` — enqueue a workflow by name on a queue from a DBOS instance or a `DBOSClient` (`dbos.client/enqueue-workflow!` now delegates to it), with no reference to its fn and no need for it to be registered locally (another process, another application sharing the system database, or another DBOS SDK). Called from a workflow body, the enqueue is recorded as a parent step and the child id is derived from the parent's, so replay doesn't enqueue it twice. Missing queue throws `:dbos.core/missing-queue`. See "Enqueuing by name" in the README.
 - Both `enqueue-workflow!` fns accept a String workflow name (no className) for workflows registered by non-Java SDKs. Java executors on DBOS 1.1 can't run those. Any other target throws `:dbos.core/invalid-workflow-target`.
 - `:workflow/timeout` accepts `:none`, `:inherit` or a `Timeout` instance, besides a `Duration`.
 - `:workflow/queue` accepts a `QueueName`.
@@ -19,10 +19,11 @@ Moves to dbos-transact-java 1.1.1 ([1.1.0 release notes](https://github.com/dbos
 - `:workflow/application-name` (enqueue only) and `:application-name` on `->enqueue-options`, for targeting an application that shares the system database.
 - `create-client`: `:application-name` (scope the client to one application's rows) and `:use-listen-notify?`.
 - `dbos-config`: `:database-polling-concurrency` and `:notification-coalesce-interval`.
-- `dbos.query/list-workflows` filters: `:application-names` / `:application-name` and `:schedule-names` / `:schedule-name`.
+- `dbos.query/list-workflows` filters: `:application-names` and `:schedule-names`. Each takes one string or a collection, as do `:workflow-ids`, `:statuses` and `:executor-ids` now.
 - `:application-name` and `:schedule-name` on status maps, `:application-name` on step and app-version maps.
 - `dbos.constants/status-delayed` (`"DELAYED"`).
 - The exported clj-kondo `:dbos-clj/step-body-violation` linter also flags `enqueue-workflow!` called from inside a step body.
+- New exported clj-kondo linter `:dbos-clj/ignored-application-name` (warning): `:workflow/application-name` in an options map literal passed to `start-workflow!`, which silently ignores it. Only `enqueue-workflow!` honours the key.
 
 ### Changed
 
@@ -36,7 +37,8 @@ Moves to dbos-transact-java 1.1.1 ([1.1.0 release notes](https://github.com/dbos
 
 ### Deprecated
 
-- Passing a pre-built `DBOSClient$EnqueueOptions` to `dbos.client/enqueue-workflow!` — still accepted, but the class is deprecated in DBOS. Use `dev.dbos.transact.EnqueueOptions` or an options map.
+- Passing a pre-built `DBOSClient$EnqueueOptions` to `enqueue-workflow!` with a `DBOSClient` — still accepted, but the class is deprecated in DBOS (removal in 2.0), and a warning is logged once per JVM. Use `dev.dbos.transact.EnqueueOptions` or an options map.
+- `dbos.query/list-workflows` `:status` (single string) — still works and merges into `:statuses`, which now takes a string or a collection. Prefer `:statuses`.
 - DBOS 1.1 deprecates in-memory `Queue` registration. `:queues` keeps working; dbos-clj moves to data-driven queue maps in 0.9.0.
 
 ### Fixed

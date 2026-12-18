@@ -446,7 +446,53 @@
   []
   (DBOS/workflowId))
 
-;; -- Enqueue options (shared by both enqueue-workflow! fns) ------------------
+;; -- Enqueueing (DBOS instance or DBOSClient) ---------------------------------
+
+(defonce ^:private legacy-enqueue-options-warned? (atom false))
+
+(defn- warn-legacy-enqueue-options!
+  "Log, once per JVM, that DBOSClient$EnqueueOptions is deprecated in DBOS."
+  []
+  (when (compare-and-set! legacy-enqueue-options-warned? false true)
+    (trove/log! {:level :warn
+                 :id :enqueue/deprecated-options
+                 :msg (str "DBOSClient$EnqueueOptions is deprecated in DBOS and "
+                           "will be removed in 2.0 - pass a "
+                           "dev.dbos.transact.EnqueueOptions or an options map "
+                           "to enqueue-workflow! instead")})))
+
+(defprotocol WorkflowEnqueuer
+  "The enqueue step of `enqueue-workflow!`, satisfied by both DBOS and
+  DBOSClient. `opts` is what `resolve-enqueue-options` built."
+  ;; Metadata extension for the same reason as AppVersioned: plain-map stubs
+  ;; that survive a REPL reload.
+  :extend-via-metadata true
+  (-enqueue-workflow! [this opts args]
+    "Enqueue with the resolved `opts` and the Object[] `args`; returns the
+    raw WorkflowHandle.")
+  (-missing-queue-type [this]
+    "The :error/type thrown when an enqueue has no queue."))
+
+(extend-protocol WorkflowEnqueuer
+  DBOS
+  (-enqueue-workflow! [this opts args]
+    (when (instance? DBOSClient$EnqueueOptions opts)
+      (throw (ex-info "DBOSClient$EnqueueOptions is client-only (and deprecated) - pass an EnqueueOptions or an options map"
+                      {:error/type ::invalid-options
+                       :options opts})))
+    ;; Inside a workflow body DBOS records this as a parent step, which is what
+    ;; makes the enqueue replay-safe.
+    (.enqueueWorkflow ^DBOS this ^EnqueueOptions opts ^objects args))
+  (-missing-queue-type [_] ::missing-queue)
+
+  DBOSClient
+  (-enqueue-workflow! [this opts args]
+    (if (instance? DBOSClient$EnqueueOptions opts)
+      ;; Legacy (deprecated) overload, kept for pre-built legacy options.
+      (do (warn-legacy-enqueue-options!)
+          (.enqueueWorkflow ^DBOSClient this ^DBOSClient$EnqueueOptions opts ^objects args))
+      (.enqueueWorkflow ^DBOSClient this ^EnqueueOptions opts ^objects args)))
+  (-missing-queue-type [_] :dbos.client/missing-queue))
 
 (defn- enqueue-target
   "Resolve an enqueue target to its `{:wf-name .. :class-name ..}` identity: a
@@ -463,17 +509,18 @@
                            :workflow/target wf-target}))))
 
 (defn ^:no-doc resolve-enqueue-options
-  "Build the options `enqueue-workflow!` (here and in `dbos.client`) hands to
-  DBOS: validate `wf-target` (see `enqueue-workflow!`), normalize `id-or-opts`
-  via `->workflow-opts`, require a queue (throwing ex-info with
-  `missing-queue-type` as :error/type when absent), resolve
+  "Build the options `enqueue-workflow!` hands to DBOS: validate `wf-target`
+  (see `enqueue-workflow!`), normalize `id-or-opts` via `->workflow-opts`,
+  require a queue (throwing ex-info whose :error/type comes from
+  `-missing-queue-type` on `dbos-or-client`: :dbos.core/missing-queue for a
+  DBOS, :dbos.client/missing-queue for a DBOSClient), resolve
   :workflow/app-version :latest against `dbos-or-client`, and build an
   EnqueueOptions.
 
   A pre-built EnqueueOptions or legacy DBOSClient$EnqueueOptions is returned
   verbatim; a pre-built StartWorkflowOptions can't be enqueued and throws
   ex-info with :error/type :dbos.core/invalid-options."
-  [dbos-or-client wf-target id-or-opts missing-queue-type]
+  [dbos-or-client wf-target id-or-opts]
   (let [{:keys [wf-name class-name]} (enqueue-target wf-target)
         {built ::built :keys [workflow-id queue] :as opts} (->workflow-opts id-or-opts)]
     (cond
@@ -487,7 +534,7 @@
 
       (nil? queue)
       (throw (ex-info "enqueue-workflow! requires a queue - set :workflow/queue"
-                      {:error/type missing-queue-type
+                      {:error/type (-missing-queue-type dbos-or-client)
                        :workflow/key wf-target
                        :workflow/id workflow-id}))
 
@@ -773,14 +820,19 @@
   registered by another process or another application sharing the system
   database, or one written with another DBOS SDK (Python/TS/Go).
 
-  Called from INSIDE another workflow's body it behaves like `start-workflow!`:
-  the enqueue is recorded as a step of the parent, and the child (absent an
-  explicit id) gets an id derived from the parent's, so replaying the parent
-  returns the recorded child instead of enqueuing it twice. Do so on the
-  workflow thread in deterministic order (mapv, never pmap/future) — replay
-  depends on it.
+  Works on both a DBOS instance (an executor) and a DBOSClient (a process that
+  runs no executor, e.g. a web tier) — `dbos.client/enqueue-workflow!` is the
+  same function.
 
-  - `dbos`       the DBOS instance returned by `create`
+  Called from INSIDE another workflow's body (DBOS instance) it behaves like
+  `start-workflow!`: the enqueue is recorded as a step of the parent, and the
+  child (absent an explicit id) gets an id derived from the parent's, so
+  replaying the parent returns the recorded child instead of enqueuing it
+  twice. Do so on the workflow thread in deterministic order (mapv, never
+  pmap/future) — replay depends on it.
+
+  - `dbos-or-client` the DBOS instance returned by `create`, or a DBOSClient
+                 (see `dbos.client/create-client`)
   - `wf-target`  a namespaced keyword (the workflow's registration key, giving
                  its workflowName + className), or a non-blank String workflow
                  name with no className — for workflows registered by
@@ -792,24 +844,24 @@
   - `id-or-opts` a workflow-id string, an options map (see `->workflow-opts`),
                  or a pre-built EnqueueOptions (forwarded verbatim). A queue is
                  REQUIRED for the string/map forms — set :workflow/queue (a
-                 name string, Queue or QueueName instance). A
-                 StartWorkflowOptions or legacy DBOSClient$EnqueueOptions is
-                 rejected with ex-info
+                 name string, Queue or QueueName instance); without one it
+                 throws ex-info with :error/type :dbos.core/missing-queue
+                 (:dbos.client/missing-queue for a DBOSClient). A
+                 StartWorkflowOptions is rejected with ex-info
+                 :dbos.core/invalid-options, and so is a legacy
+                 DBOSClient$EnqueueOptions on a DBOS instance (a DBOSClient
+                 still accepts it, deprecated in DBOS, with a one-time
+                 warning)
   - `input`      the single serializable workflow argument
 
-  (enqueue-workflow! dbos :my/wf
+  (enqueue-workflow! dbos-or-client :my/wf
                      {:workflow/id \"wf-1\" :workflow/queue \"my-queue\"}
                      {:some \"input\"})"
   ^WorkflowHandle
-  [^DBOS dbos wf-target id-or-opts input]
-  (let [opts (resolve-enqueue-options dbos wf-target id-or-opts ::missing-queue)]
-    (when (instance? DBOSClient$EnqueueOptions opts)
-      (throw (ex-info "DBOSClient$EnqueueOptions is client-only (and deprecated) - pass an EnqueueOptions or an options map"
-                      {:error/type ::invalid-options
-                       :workflow/target wf-target
-                       :options opts})))
+  [dbos-or-client wf-target id-or-opts input]
+  (let [opts (resolve-enqueue-options dbos-or-client wf-target id-or-opts)]
     (add-derefable
-     (.enqueueWorkflow dbos ^EnqueueOptions opts (object-array [input])))))
+     (-enqueue-workflow! dbos-or-client opts (object-array [input])))))
 
 (defn apply-schedules!
   "Install a WorkflowSchedule for every definition carrying a :workflow/schedule.

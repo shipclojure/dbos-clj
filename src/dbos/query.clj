@@ -9,14 +9,29 @@
                                WorkflowState
                                WorkflowStatus)))
 
+(defn- ->coll
+  "Normalise a list-style filter value: nil -> [], a collection -> a vector of
+  it, anything else (e.g. a single string) -> a one-element vector."
+  [x]
+  (cond
+    (nil? x) []
+    (coll? x) (vec x)
+    :else [x]))
+
 (defn ->list-workflows-input
-  "Build a ListWorkflowsInput from a map. Supported keys:
-   - :workflow-ids       - Collection of workflow UUIDs to query
+  "Build a ListWorkflowsInput from a map. Supported keys.
+
+  List-style filters (:workflow-ids, :statuses, :executor-ids,
+  :application-names, :schedule-names) each take ONE value or a collection of
+  them; a single string is the same as a one-element vector.
+
+   - :workflow-ids       - Workflow UUID(s) to query
    - :workflow-name      - Filter by workflow function name
-   - :statuses           - Collection of status strings (PENDING, ERROR, etc.)
-   - :status             - Single status string
+   - :statuses           - Status string(s) (PENDING, ERROR, etc.)
+   - :status             - DEPRECATED alias of :statuses, still honoured and
+                           merged into it; use :statuses
    - :queue-name         - Filter by queue name
-   - :executor-ids       - Collection of executor IDs
+   - :executor-ids       - Executor ID(s)
    - :start-time         - OffsetDateTime for created_at >= filter
    - :end-time           - OffsetDateTime for created_at <= filter
    - :limit              - Max results to return
@@ -25,24 +40,20 @@
    - :load-input?        - Include workflow inputs in result
    - :load-output?       - Include workflow outputs in result
    - :workflow-id-prefix - Filter by workflow-id prefix
-   - :application-names  - Collection of DBOS application names
-   - :application-name   - Single application name
-   - :schedule-names     - Collection of schedule names (scheduled workflows)
-   - :schedule-name      - Single schedule name"
+   - :application-names  - DBOS application name(s)
+   - :schedule-names     - Schedule name(s) (scheduled workflows)"
   ^ListWorkflowsInput
   [m]
-  (let [with-single (fn [coll-key single-key]
-                      (vec (concat (get m coll-key)
-                                   (when-let [x (get m single-key)] [x]))))
-        states (mapv #(WorkflowState/valueOf %) (with-single :statuses :status))
-        application-names (with-single :application-names :application-name)
-        schedule-names (with-single :schedule-names :schedule-name)]
+  (let [states (mapv #(WorkflowState/valueOf %)
+                     (concat (->coll (:statuses m)) (->coll (:status m))))
+        application-names (->coll (:application-names m))
+        schedule-names (->coll (:schedule-names m))]
     (cond-> (ListWorkflowsInput.)
-      (:workflow-ids m) (.withWorkflowIds ^java.util.List (vec (:workflow-ids m)))
+      (:workflow-ids m) (.withWorkflowIds ^java.util.List (->coll (:workflow-ids m)))
       (:workflow-name m) (.withWorkflowName ^String (:workflow-name m))
       (seq states) (.withStatus ^java.util.List states)
       (:queue-name m) (.withQueueName ^String (:queue-name m))
-      (:executor-ids m) (.withExecutorIds ^java.util.List (vec (:executor-ids m)))
+      (:executor-ids m) (.withExecutorIds ^java.util.List (->coll (:executor-ids m)))
       (:start-time m) (.withStartTime (:start-time m))
       (:end-time m) (.withEndTime (:end-time m))
       (:limit m) (.withLimit (int (:limit m)))
@@ -126,7 +137,8 @@
 (defn list-workflows
   "Query workflows from DBOS with optional filters, returning a vector of
   status maps. `queryable` is either a DBOS instance or a DBOSClient — the
-  same call works on both.
+  same call works on both. See `->list-workflows-input` for the filter keys;
+  each list-style filter takes one value or a collection.
 
    Example:
    (list-workflows client

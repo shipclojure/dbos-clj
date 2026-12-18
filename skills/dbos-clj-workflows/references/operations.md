@@ -81,6 +81,7 @@ Config lands in `.clj-kondo/imports/com.shipclojure/dbos-clj/` (gitignore `.clj-
 | `:dbos-clj/empty-step-body` | warning | step with no body (recorded as run, does nothing) |
 | `:dbos-clj/nested-step` | error | a step inside another step's body |
 | `:dbos-clj/step-body-violation` | error | `start-workflow!`, `enqueue-workflow!`, `set-event!`, `workflow-sleep`, `get-event` inside a step body |
+| `:dbos-clj/ignored-application-name` | warning | `:workflow/application-name` in a map literal passed to `start-workflow!` — only `enqueue-workflow!` honours it |
 
 Tune any of them in `.clj-kondo/config.edn`: `{:linters {:dbos-clj/empty-step-body {:level :off}}}`.
 
@@ -128,7 +129,7 @@ Step maps carry `:serialization` — the format the step checkpoint was written 
 dbos-clj 0.8.x is built on dbos-transact-java 1.1.1 (0.7.x: 1.0.0; 0.9.x: 1.2.0). Upgrade the whole fleet through 0.8.x — 0.8 can run alongside 0.7 during a rollout, 0.9 can't. Don't pin `dev.dbos/transact` to 1.1.0 (1.1.1 keeps payloads intact through Conductor export/import).
 
 - **Migrations** go up to 112. `:migrate? true` runs them on launch; otherwise `dbosctl migrate` (`transact-cli` is gone).
-- **Shared system database**: several apps can share one, told apart by `:app-name`. Status/step/version maps carry `:application-name`; filter with `:application-name(s)` in `list-workflows`; scope a client with `:application-name` on `create-client`; target another app's workflow with `:workflow/application-name` on enqueue. Registering a queue/schedule/version another app owns throws `DBOSApplicationNameConflictException`. Pre-1.1 rows have a NULL application and are visible to every app.
+- **Shared system database**: several apps can share one, told apart by `:app-name`. Status/step/version maps carry `:application-name`; filter with `:application-names` in `list-workflows`; scope a client with `:application-name` on `create-client`; target another app's workflow with `:workflow/application-name` on enqueue. Registering a queue/schedule/version another app owns throws `DBOSApplicationNameConflictException`. Pre-1.1 rows have a NULL application and are visible to every app.
 - **App version** now hashes in the app name — another reason to always set `:app-version` manually. Workflows with no app version are dequeued only by executors on the latest version.
 - **Recovery re-enqueues**: a `PENDING` workflow whose executor is gone goes back to `ENQUEUED` (on DBOS's internal queue if it had none) and any executor may run it. Conductor-managed executors don't self-recover at launch.
 - **Validation**: negative `:workflow/priority` and half-configured queue rate limits are rejected.
