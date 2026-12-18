@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-18
+
 Moves to dbos-transact-java 1.1.1 ([1.1.0 release notes](https://github.com/dbos-inc/dbos-transact-java/releases/tag/1.1.0), [1.1.1 release notes](https://github.com/dbos-inc/dbos-transact-java/releases/tag/1.1.1)). It can run alongside 0.7 executors during a rolling upgrade, and is the required step before 0.9 (DBOS 1.2). Read "Upgrading from 0.7 (DBOS 1.0 → 1.1)" in the README before rolling it out.
 
 ### Added
@@ -137,7 +139,8 @@ Moves to dbos-transact-java 1.1.1 ([1.1.0 release notes](https://github.com/dbos
 - `dbos.constants` — status strings and status sets as `.cljc`, shareable with a ClojureScript UI.
 - Application-version targeting, including resolving `:latest` at dispatch time.
 
-[unreleased]: https://github.com/shipclojure/dbos-clj/compare/v0.7.0...HEAD
+[unreleased]: https://github.com/shipclojure/dbos-clj/compare/v0.8.0...HEAD
+[0.8.0]: https://github.com/shipclojure/dbos-clj/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/shipclojure/dbos-clj/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/shipclojure/dbos-clj/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/shipclojure/dbos-clj/compare/v0.4.0...v0.5.0
