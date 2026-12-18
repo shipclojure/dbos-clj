@@ -240,7 +240,9 @@
   - `:priority` (int, lower runs first),
   - `:delay` (Duration),
   - `:app-version` (String) - pin the workflow to a specific application version,
-  - `:deadline` (Instant),
+  - `:deadline` (Instant) - can't be combined with an explicit `:timeout` (a
+    Duration or `Timeout/of`): throws ex-info with :error/type
+    :dbos.core/invalid-options. `:none` and `:inherit` are fine,
   - `:queue-partition-key` (String),
   - `:application-name` (String) - the DBOS application the workflow belongs
     to, when several apps share one system database.
@@ -261,6 +263,16 @@
         (throw (ex-info "->enqueue-options requires a :queue"
                         {:error/type ::invalid-options
                          :options x})))
+      ;; DBOS' EnqueueOptions record rejects an explicit timeout together with
+      ;; a deadline (a raw IllegalArgumentException); surface it as ex-info
+      ;; like every other validation here. :none and :inherit are fine.
+      (when (and deadline timeout
+                 (not (contains? #{(Timeout/none) (Timeout/inherit)}
+                                 (->timeout timeout))))
+        (throw (ex-info "an explicit :timeout (a Duration) can't be combined with a :deadline - use :none or :inherit, or drop one of them"
+                        {:error/type ::invalid-options
+                         :timeout timeout
+                         :deadline deadline})))
       (cond-> (EnqueueOptions. ^String workflow-name ^String class-name
                                (QueueName. ^String queue-str))
         workflow-id (.withWorkflowId ^String workflow-id)

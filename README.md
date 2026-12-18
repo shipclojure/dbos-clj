@@ -256,6 +256,10 @@ Enqueuing looks the same, but **requires a queue** (that's how a worker finds th
 {:workflow/timeout :inherit}                 ; whatever the parent workflow has
 ```
 
+Leave `:workflow/timeout` out and, inside a workflow body, you get `:inherit` (unless DBOS has an ambient `WorkflowOptions` timeout set; outside a workflow, and from a `DBOSClient`, there is nothing to inherit, so no timeout).
+
+An explicit timeout (a `Duration`) can't be combined with `:workflow/deadline` when enqueuing: `enqueue-workflow!` throws `ex-info` with `:error/type :dbos.core/invalid-options` (DBOS rejects the pair). `:none` and `:inherit` can be combined with a deadline. `start-workflow!` doesn't check this.
+
 ### App version
 
 Every workflow row records the `:app-version` that started it, and by default a workflow only runs on an executor whose version matches. That's usually what you want (a workflow keeps running the code it started on), but it bites when your enqueue side and your worker are on different deploys - the work can sit unclaimed. Pin it explicitly when you need to:
@@ -882,7 +886,7 @@ The bridge is off by default, so nothing is injected into your backend's own con
 **dbos-clj API changes you may hit**
 
 - `->enqueue-options` now returns a `dev.dbos.transact.EnqueueOptions` (was `DBOSClient$EnqueueOptions`, now deprecated in DBOS - a pre-built one is still accepted by `client/enqueue-workflow!`), and it now requires `:queue`.
-- `StartWorkflowOptions.timeout()` returns a `Timeout` instead of a `Duration` (a DBOS change) - only matters if you read it back from a pre-built options object.
+- The `EnqueueOptions` that `->enqueue-options` returns reports `.timeout()` as a `Timeout`, where the legacy `DBOSClient$EnqueueOptions` reported a `Duration` - only matters if you read it back from the options object (`StartWorkflowOptions.timeout()` already returned a `Timeout` in DBOS 1.0).
 - Status, step and version maps gained keys (`:application-name`, `:schedule-name`), so whole-map comparisons in tests need updating - compare with `select-keys`.
 - `dbos.constants` sets (`in-progress-statuses`, `all-statuses`) now include `"DELAYED"`.
 - New `:error/type` values: `:dbos.core/invalid-options` (wrong pre-built options for the call) and `:dbos.core/invalid-workflow-target`. The client keeps `:dbos.client/missing-queue`.

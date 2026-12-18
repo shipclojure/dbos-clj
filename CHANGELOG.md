@@ -33,7 +33,7 @@ Moves to dbos-transact-java 1.1.1 ([1.1.0 release notes](https://github.com/dbos
 - **Breaking:** `->enqueue-options` returns a `dev.dbos.transact.EnqueueOptions` instead of a `DBOSClient$EnqueueOptions`, and throws when `:queue` is missing (ex-info with `:error/type :dbos.core/invalid-options`).
 - **Breaking:** status, step and app-version maps gained keys, so whole-map comparisons need updating.
 - **Breaking:** `dbos.constants/in-progress-statuses` and `all-statuses` include `"DELAYED"`.
-- `StartWorkflowOptions.timeout()` returns a `Timeout` rather than a `Duration` (a DBOS change).
+- The `EnqueueOptions` that `->enqueue-options` now returns reports `.timeout()` as a `Timeout`, where the legacy `DBOSClient$EnqueueOptions` reported a `Duration`. Only matters if you read it back from the options object (`StartWorkflowOptions.timeout()` already returned a `Timeout` in DBOS 1.0).
 
 ### Deprecated
 
@@ -47,6 +47,7 @@ Moves to dbos-transact-java 1.1.1 ([1.1.0 release notes](https://github.com/dbos
 - `dbos.client/enqueue-workflow!` given a `StartWorkflowOptions` throws `:dbos.core/invalid-options` instead of a misleading missing-queue error.
 - `dbos.constants` was missing the `DELAYED` status.
 - An invalid `:workflow/timeout` value throws an `ex-info` instead of a `ClassCastException`.
+- `->enqueue-options` (so `enqueue-workflow!`) given an explicit `:timeout` together with a `:deadline` throws `ex-info` with `:error/type :dbos.core/invalid-options`, instead of a raw `IllegalArgumentException` from DBOS. `:none` and `:inherit` still combine with a deadline. `start-workflow!` is unchanged.
 
 ## [0.7.0] - 2026-08-07
 

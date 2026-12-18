@@ -392,6 +392,26 @@
   (try (f) ::no-throw
        (catch clojure.lang.ExceptionInfo e (ex-data e))))
 
+(deftest ->enqueue-options-timeout-deadline-test
+  (let [deadline (Instant/parse "2030-01-01T00:00:00Z")
+        build (fn [timeout]
+                (core/->enqueue-options (cond-> {:workflow-name "wf"
+                                                 :class-name "my.ns"
+                                                 :queue "q"
+                                                 :deadline deadline}
+                                          timeout (assoc :timeout timeout))))]
+    (testing "an explicit timeout together with a deadline throws ex-info, not a raw IllegalArgumentException"
+      (doseq [timeout [(Duration/ofSeconds 5) (Timeout/of (Duration/ofSeconds 5))]]
+        (let [data (thrown-data #(build timeout))]
+          (is (= :dbos.core/invalid-options (:error/type data)))
+          (is (= timeout (:timeout data)))
+          (is (= deadline (:deadline data))))))
+
+    (testing "a deadline alone, or with :none / :inherit, builds"
+      (doseq [timeout [nil :none :inherit]]
+        (is (= deadline (.deadline ^EnqueueOptions (build timeout)))
+            (str "timeout " (pr-str timeout)))))))
+
 (def ^:private missing-queue-stub
   "Stands in for a DBOS/DBOSClient where only the error type for a missing
   queue matters. Plain data via metadata extension, like `app-versioned-stub`."
